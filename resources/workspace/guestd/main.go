@@ -1,3 +1,5 @@
+//go:build linux
+
 // guestd runs as PID 1 inside the workspace microVM. It mounts the
 // persistent ext4 disk at /workspace and speaks a line-oriented protocol on
 // the serial console: every frame is "WSP:" + base64(JSON) + "\n".
