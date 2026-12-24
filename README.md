@@ -15,9 +15,11 @@ virtualization on all supported hosts, so the service has a single VM backend:
 | Windows | x64 / arm64 | WHP (`whp`, Windows Hypervisor Platform feature) |
 | macOS | **arm64 only** | Hypervisor.framework (`hvf`) |
 
-**Intel Mac (`darwin/amd64`) is intentionally not supported**: OpenVMM only
-implements macOS on Apple Silicon. `workspace-res` exits with a clear error on
-`darwin/amd64`. Guest architecture must match the host architecture.
+Supported build targets (5): `linux/amd64`, `linux/arm64`, `darwin/arm64`,
+`windows/amd64`, `windows/arm64`. **Intel Mac (`darwin/amd64`) is dropped**:
+OpenVMM only implements macOS on Apple Silicon, and `workspace-res` exits with
+a clear error if built/run there. Guest architecture must match the host
+architecture.
 
 ## Resource model
 
