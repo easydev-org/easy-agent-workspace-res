@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>workspace UI</title>
+<style>body{font:13px/1.4 system-ui;margin:8px;color:#222;background:#fff}pre{background:#f4f4f5;padding:8px;border-radius:6px;overflow:auto;max-height:180px}.bad{color:#b91c1c}.ok{color:#15803d}.tag{display:inline-block;background:#e0e7ff;border-radius:4px;padding:1px 6px;font-size:11px;margin-right:4px}a{color:#2563eb}</style>
+</head><body><div id="root">loading…</div>
+<script>
+function send(msg){ parent.postMessage(msg, '*'); }
+function role(){ return (location.hash.split('/')[1]||'status-card'); }
+function card(data){
+  const root=document.getElementById('root'); root.innerHTML='';
+  const t=role();
+  const h=document.createElement('div');
+  h.innerHTML = '<span class="tag">workspace</span><b>'+t+'</b> <small>'+(data.method||'')+'</small>';
+  root.appendChild(h);
+  const pre=document.createElement('pre');
+  if(t==='workspace/status-card'){
+    const r=data.result||{}; pre.textContent='state: '+(r.state||'?')+'\nworkspace: '+(data.resource_id||r.id||'')+
+      '\nbackend: '+(r.backend||'openvmm')+' ('+(r.isolation||'vm')+')'+(r.hypervisor?' / '+r.hypervisor:'');
+  } else if(t==='workspace/exec-card'){
+    const r=data.result||{}; pre.textContent=(r.output||'')+(r.exit_code!==undefined?'\n[exit '+r.exit_code+']':'');
+  } else if(t==='workspace/file-card'){
+    const r=data.result||{}; const code=r.file_code||r.file||'';
+    pre.innerHTML='file_code: <b>'+code+'</b>\n'+(r.file?'<a target="_blank" href="/files/'+r.file_code+'">download</a>':'');
+  } else {
+    pre.textContent=JSON.stringify(data.result!==undefined?data.result:data.error,null,2);
+  }
+  if(data.error){ const e=document.createElement('div'); e.className='bad'; e.textContent=data.error.code+': '+data.error.message; root.appendChild(e); }
+  root.appendChild(pre);
+  send({type:'card-height', height: Math.max(80, root.scrollHeight + 24)});
+}
+function panel(ctx){
+  const root=document.getElementById('root'); root.innerHTML='';
+  root.innerHTML='<span class="tag">workspace</span><b>'+(ctx.resource_id||'')+'</b>';
+  const pre=document.createElement('pre'); pre.textContent=JSON.stringify(ctx,null,2); root.appendChild(pre);
+  send({type:'card-height', height: Math.max(120, root.scrollHeight+24)});
+}
+window.addEventListener('message', ev=>{
+  const m=ev.data||{};
+  if(m.type==='card-data') card(m.data||{});
+  if(m.type==='detail-data') panel(m.data||{});
+  if(m.type==='theme') document.body.style.background=m.theme==='dark'?'#111':'#fff', document.body.style.color=m.theme==='dark'?'#eee':'#222';
+});
+send({type:'card-ready'});
+</script></body></html>

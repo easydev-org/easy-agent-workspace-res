@@ -1,0 +1,138 @@
+# easy-agent-workspace-res
+
+Stateful **workspace** resource service for easy-agent (ARP v1 over NATS): one
+**OpenVMM** microVM per workspace id, a persistent ext4 disk, an in-guest agent
+(`guestd`) over the serial console, idle pause and snapshot/restore.
+
+## One backend for every supported host
+
+OpenVMM (Microsoft, single `openvmm` executable) provides hardware
+virtualization on all supported hosts, so the service has a single VM backend:
+
+| Host OS | Arch | OpenVMM hypervisor |
+|---|---|---|
+| Linux | x64 / arm64 | KVM (`kvm`) or MSHV (`mshv`) |
+| Windows | x64 / arm64 | WHP (`whp`, Windows Hypervisor Platform feature) |
+| macOS | **arm64 only** | Hypervisor.framework (`hvf`) |
+
+**Intel Mac (`darwin/amd64`) is intentionally not supported**: OpenVMM only
+implements macOS on Apple Silicon. `workspace-res` exits with a clear error on
+`darwin/amd64`. Guest architecture must match the host architecture.
+
+## Resource model
+
+- Resource type: `workspace` (stateful), resource id = workspace id
+  (e.g. `workspace/ws-1` or just `ws-1`).
+- Single role `user` (level 10): can call every method and watch events.
+- Methods (`workspace.<method>`):
+  - `create` — create/start the VM (idempotent)
+  - `status` — `{state: new|running|frozen|snapshotted, backend: openvmm, isolation: vm, hypervisor}`
+  - `exec` — run a shell command in `/workspace` (`cmd`, `timeout_s`)
+  - `read_file` / `write_file` / `list` / `stat` — file API inside `/workspace`
+  - `upload_file` / `download_file` — exchange files with the shared file service (`file_code`)
+  - `freeze` / `resume` — pause / resume the VM (SIGSTOP-like through the OpenVMM REPL, instant)
+  - `snapshot` — save a full VM snapshot (memory + device state) and stop OpenVMM; next use restores in ms
+  - `delete` — stop and remove the VM directory (disk + snapshot)
+- Events: `state_changed` (`{id, state}`).
+- Provision/deprovision handlers: provision records the role (resource_id → role);
+  deprovision deletes the workspace.
+
+## How a VM runs
+
+```
+openvmm --single-process
+        --kernel <vmlinux|bzImage|Image> --initrd <initrd.gz>
+        --cmdline "console=ttyS0 reboot=k panic=1 init=/init quiet"
+        --processors 1 --memory size=<mem>M,file=<dir>/mem.bin
+        --pcie-root-complex rc0 --pcie-root-port rc0:rp0
+        --virtio-blk file:<dir>/disk.raw,pcie_port=rp0
+        --com1 listen=tcp:127.0.0.1:<free port> --com2 none --com3 none
+        --log-file <dir>/openvmm.log
+```
+
+- Direct Linux boot (no UEFI/firmware). `--hv` is not needed: with
+  `--pcie-root-port` + `--virtio-blk ...,pcie_port=rp0` the guest boots with
+  plain PCIe devices (the earlier `partition does not support VPCI devices`
+  error only happened when virtio-blk was attached through VMBus/VPCI).
+- **Guest control channel**: `guestd` is PID 1 inside the initramfs and speaks
+  line-framed `WSP:<base64(JSON)>` over `ttyS0`. The host connects to the
+  `--com1 listen=tcp:...` socket and exchanges request/response frames. The
+  serial console kernel log is ignored by the parser (frames are located by
+  the `WSP:` prefix).
+- **Pause / resume / snapshot**: OpenVMM's stdin is its interactive console/REPL.
+  With a non-terminal stdin it first forwards bytes to the guest console; a
+  single `0x11` (Ctrl-Q) switches it to REPL mode, where `pause`, `resume` and
+  `save-snapshot <dir>` are executed. The service keeps the write end of that
+  pipe open, so if `workspace-res` dies OpenVMM gets EOF and exits.
+  `save-snapshot` requires `--memory size=...,file=<mem.bin>`; restoring uses
+  `--restore path=<snap dir>,kind=same-vm` with the same boot/device flags
+  (and `--memory size=...` only — the restore flag implies the snapshot's
+  file-backed memory). A restored VM starts paused, so the service sends
+  `resume` right away. Snapshots are one-shot: after a restore the snapshot
+  directory is removed and the running VM owns the state.
+- **Idle handling**: after `-freeze-idle` (default 70s) the VM is paused
+  (`freeze`); after `-snap-idle` (default 10m, `0` disables) a snapshot is saved
+  and OpenVMM stopped. The next call restores (or cold-boots) transparently.
+- **Persistent disk**: `disk.raw` (ext4). New workspaces decompress an embedded
+  empty 64 MiB ext4 image (`internal/workspace/blank_ext4.gz`, a few KiB), so no
+  `mkfs.ext4` is needed on Windows/macOS; if `mkfs.ext4` exists and `-disk-mb`
+  differs from 64 it is used instead.
+- **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
+  `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
+
+## Guest image
+
+The guest is a Linux kernel (`vmlinux` for x86_64, `Image` for arm64) plus an
+initramfs built from `resources/workspace/guestd` (static Go, PID 1) and
+busybox:
+
+```sh
+scripts/build-guest.sh /path/to/busybox out/initrd.gz amd64   # or arm64
+```
+
+`guestd` mounts `/dev/vda` (ext4) at `/workspace`, then serves:
+`ping`, `exec` (via `/bin/busybox sh -c`), `read_file`, `write_file`, `list`,
+`stat`. Paths are confined to `/workspace`.
+
+## Run
+
+```sh
+workspace-res \
+  -addr 127.0.0.1:8090 -nats nats://127.0.0.1:4222 -files-url http://127.0.0.1:8080 \
+  -root ~/.easy-agent/workspaces \
+  -openvmm /path/to/openvmm -kernel /path/to/kernel -initrd /path/to/initrd.gz \
+  [-hypervisor kvm|mshv|whp|hvf] [-mem-mib 1024] [-disk-mb 64] \
+  [-freeze-idle 70s] [-snap-idle 10m] [-ui-dir path/to/ui] [-backend openvmm|fake]
+```
+
+Environment equivalents: `OPENVMM_BIN`, `WORKSPACE_KERNEL`, `WORKSPACE_INITRD`,
+`WORKSPACE_ROOT`, `WORKSPACE_UI_DIR`, `OPENVMM_HYPERVISOR`, `NATS_URL`,
+`FILES_URL`.
+
+- Admin HTTP: `GET /healthz`, `GET /v1/workspaces`; UI bundle under
+  `/res-ui/workspace-res/0.0.1/`.
+- `-backend fake` is an in-memory backend for tests/UI development (no VM).
+
+## i18n
+
+Manifest/type/role/method/event descriptions carry `descriptions` (`en`/`zh`);
+method argument schemas use `desc`/`desc_zh`; errors are localized through the
+per-invoke `lang` field injected by core (`ctx.T`, `ctx.NewLocalizedError`).
+
+## Tests
+
+```sh
+CGO_ENABLED=0 go test ./...
+```
+
+Unit tests cover the fake backend + ARP manifest/roles/localized schema/errors.
+The OpenVMM backend is exercised end-to-end on Linux KVM (boot, exec, files,
+freeze/resume, snapshot → restore).
+
+## Install from the launcher catalog
+
+Component name `workspace-res`, binary `workspace-res`, port `8090`; the
+launcher expands `{openvmm}`, `{workspace_kernel}`, `{workspace_initrd}`,
+`{workspaces}` and runs it as the `workspace-res` component. The `openvmm`
+binary itself is distributed by Microsoft (OpenVMM CI artifacts/releases);
+put it under `<data>/bin/openvmm/current/` or set `OPENVMM_BIN`.

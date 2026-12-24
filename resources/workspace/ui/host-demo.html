@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>generic card slot demo</title>
+<style>body{font:13px system-ui;margin:16px}iframe{border:1px solid #ddd;border-radius:8px;width:420px;display:block}</style></head>
+<body><h3>invocation card (generic iframe slot)</h3>
+<div id="slot"></div>
+<script>
+// The host fetches the invocation and its UI hint (manifest ui.card + ui.base),
+// mounts the bundle iframe and pushes card-data; resizes on card-height.
+const callId = new URLSearchParams(location.search).get('call_id');
+(async () => {
+  const inv = await (await fetch('/v1/invocations/' + encodeURIComponent(callId))).json();
+  const slot = document.getElementById('slot');
+  const ui = inv.ui || {};
+  if (!ui.card || !ui.base) { slot.textContent = JSON.stringify(inv.result || inv.error, null, 2); return; }
+  const f = document.createElement('iframe');
+  f.src = ui.base + 'index.html?theme=light#/card/' + encodeURIComponent(ui.card);
+  f.style.height = (ui.height || 180) + 'px';
+  f.onload = () => f.contentWindow.postMessage({type: 'card-data', data: inv}, '*');
+  window.addEventListener('message', ev => {
+    if (ev.source !== f.contentWindow) return;
+    if (ev.data && ev.data.type === 'card-height') f.style.height = ev.data.height + 'px';
+    if (ev.data && ev.data.type === 'card-ready') f.contentWindow.postMessage({type: 'card-data', data: inv}, '*');
+  });
+  slot.appendChild(f);
+})();
+</script></body></html>

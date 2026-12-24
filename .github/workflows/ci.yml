@@ -1,0 +1,68 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  goos: linux,   goarch: amd64 }
+          - { os: ubuntu-latest,  goos: linux,   goarch: arm64 }
+          - { os: macos-latest,   goos: darwin,  goarch: amd64 }
+          - { os: macos-latest,   goos: darwin,  goarch: arm64 }
+          - { os: windows-latest, goos: windows, goarch: amd64 }
+          - { os: windows-latest, goos: windows, goarch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+      - name: Tests
+        shell: bash
+        run: CGO_ENABLED=0 go test ./...
+      - name: Build workspace-res
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "dist/workspace-res_${GOOS}_${GOARCH}${{ matrix.goos == 'windows' && '.exe' || '' }}" ./cmd/workspace-res
+      - name: Build guestd + initrd (linux guest, same arch)
+        if: matrix.goos == 'linux'
+        shell: bash
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y busybox-static cpio
+          mkdir -p dist
+          bash scripts/build-guest.sh /bin/busybox "dist/initrd_${GOARCH}.gz" "${GOARCH}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-res_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

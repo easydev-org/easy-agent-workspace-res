@@ -1,0 +1,139 @@
+package workspace
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/easydev-org/easy-agent-core/arp"
+)
+
+func TestFakeServiceFlowAndLocalization(t *testing.T) {
+	rs := arp.NewMemoryRoleStore()
+	rs.Set(WorkspaceType, "ws-1", "user")
+	svc := New(Options{Backend: NewFake()})
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: rs}, nil)
+
+	// manifest declares the single role, methods and events
+	m := svc.ARP().Manifest()
+	if len(m.ResourceTypes) != 1 || m.ResourceTypes[0].Type != WorkspaceType {
+		t.Fatalf("manifest types: %+v", m.ResourceTypes)
+	}
+	if _, ok := m.ResourceTypes[0].Roles["user"]; !ok {
+		t.Fatalf("missing role user: %+v", m.ResourceTypes[0].Roles)
+	}
+	if len(m.ResourceTypes[0].Events) == 0 || m.ResourceTypes[0].Events[0].EventType != "state_changed" {
+		t.Fatalf("missing state_changed event: %+v", m.ResourceTypes[0].Events)
+	}
+
+	seq := 0
+	call := func(method string, args any, lang string) arp.ResultPayload {
+		t.Helper()
+		seq++
+		raw := []byte("{}")
+		if args != nil {
+			raw = mustJSON(t, args)
+		}
+		return srv.Dispatch(arp.Caller{}, "c-"+method+"-"+strconv.Itoa(seq), WorkspaceType, "ws-1", method, raw, "", 0)
+	}
+
+	rp := call("create", nil, "zh")
+	if !rp.OK || rp.Role != "user" {
+		t.Fatalf("create: %+v", rp)
+	}
+	if rp := call("write_file", WriteFileArgs{Path: "notes/a.txt", Content: "hello 世界"}, "en"); !rp.OK {
+		t.Fatalf("write_file: %+v", rp)
+	}
+	rp = call("read_file", ReadFileArgs{Path: "notes/a.txt"}, "en")
+	if !rp.OK {
+		t.Fatalf("read_file: %+v", rp)
+	}
+	var rr map[string]any
+	mustUnmarshal(t, rp.Result, &rr)
+	if got, _ := base64.StdEncoding.DecodeString(rr["content_base64"].(string)); string(got) != "hello 世界" {
+		t.Fatalf("read back %q", got)
+	}
+	if rp := call("exec", ExecArgs{Cmd: "cat /workspace/notes/a.txt", TimeoutS: 5}, "en"); !rp.OK {
+		t.Fatalf("exec: %+v %+v details=%+v", rp, rp.Error, rp.Error.Details)
+	}
+	if rp := call("list", PathArgs{Path: "/"}, "en"); !rp.OK {
+		t.Fatalf("list: %+v", rp)
+	}
+	if rp := call("stat", PathArgs{Path: "notes/a.txt"}, "en"); !rp.OK {
+		t.Fatalf("stat: %+v", rp)
+	}
+	if rp := call("freeze", nil, "en"); !rp.OK {
+		t.Fatalf("freeze: %+v", rp)
+	}
+	rp = call("status", nil, "en")
+	mustUnmarshal(t, rp.Result, &rr)
+	if rr["state"] != "frozen" {
+		t.Fatalf("state after freeze: %v", rr["state"])
+	}
+	if rp := call("resume", nil, "en"); !rp.OK {
+		t.Fatalf("resume: %+v", rp)
+	}
+	if rp := call("snapshot", nil, "en"); !rp.OK {
+		t.Fatalf("snapshot: %+v", rp)
+	}
+	// after a snapshot, the next call restores (fake: running again) and keeps files
+	if rp := call("exec", ExecArgs{Cmd: "cat /workspace/notes/a.txt", TimeoutS: 5}, "en"); !rp.OK {
+		t.Fatalf("exec after snapshot: %+v", rp)
+	}
+
+	// localized error (Dispatch has no per-call lang → English fallback; the
+	// zh catalog entries are exercised by core's per-invoke lang field)
+	rp = call("read_file", ReadFileArgs{Path: "missing.txt"}, "en")
+	if rp.OK || rp.Error == nil || rp.Error.Message != "file not found: no such file: /missing.txt" {
+		t.Fatalf("en error: ok=%v err=%#v", rp.OK, rp.Error)
+	}
+	// schema descriptions are localized through desc_zh
+	sch := arp.LocalizeSchema(svc.ARP().Manifest().ResourceTypes[0].Methods[0].ParamsSchema, "zh")
+	if sch == nil {
+		t.Fatal("params schema missing")
+	}
+}
+
+func TestLocalizedSchemaDescZh(t *testing.T) {
+	svc := New(Options{Backend: NewFake()})
+	var params map[string]any
+	for _, m := range svc.ARP().Manifest().ResourceTypes[0].Methods {
+		if m.MethodID == "exec" {
+			params = m.ParamsSchema
+		}
+	}
+	en := arp.LocalizeSchema(params, "en")
+	zh := arp.LocalizeSchema(params, "zh")
+	enJSON, _ := json.Marshal(en)
+	zhJSON, _ := json.Marshal(zh)
+	if string(enJSON) == string(zhJSON) || !strings.Contains(string(zhJSON), "要在 /workspace 中执行的 shell 命令") {
+		t.Fatalf("zh schema not localized: %s", zhJSON)
+	}
+}
+
+func TestRequiresGrantedRole(t *testing.T) {
+	svc := New(Options{Backend: NewFake()})
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: arp.NewMemoryRoleStore()}, nil)
+	rp := srv.Dispatch(arp.Caller{}, "c1", WorkspaceType, "ws-x", "status", []byte("{}"), "", 0)
+	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("expected forbidden without grant, got %+v", rp)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustUnmarshal(t *testing.T, b []byte, v any) {
+	t.Helper()
+	if err := json.Unmarshal(b, v); err != nil {
+		t.Fatal(err)
+	}
+}
