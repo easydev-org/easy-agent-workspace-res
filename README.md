@@ -101,15 +101,18 @@ only (host firewall/VPN/proxy apply because traffic uses host sockets).
   (`freeze`); after `-snap-idle` (default 10m, `0` disables) a snapshot is saved
   and OpenVMM stopped. The next call restores (or cold-boots) transparently.
 - **Persistent disk**: `disk.raw`, a **sparse raw ext4 image, 16 GiB capacity by
-  default** (`-disk-mb 16384`). It is created with `truncate` + `mkfs.ext4 -m 0
-  -i 1048576 -J size=4` (or the sparse embedded template fallback), so a fresh
-  workspace only allocates ~10-25 MiB on the host; the rest of the 16 GiB is a
-  sparse hole that gets allocated as the guest writes, and is never reserved up
-  front (host `du` grows with real usage, `du --apparent-size` stays 16G).
-  Without `mkfs.ext4` (Windows/macOS) the service materializes an embedded 64 MiB
-  empty ext4 template sparsely (`internal/workspace/blank_ext4.gz`) and logs a
-  warning that the disk is 64 MiB instead of the requested size; install e2fsprogs
-  (or run in WSL) for full-size disks there.
+  default** (`-disk-mb 16384`). By default it is materialized from an embedded
+  sparse template of a freshly formatted empty 16 GiB ext4
+  (`internal/workspace/blank16.img.gz`: ~1600 non-zero 4 KiB metadata blocks,
+  ~42 KiB compressed). Only those metadata blocks are written into a truncated
+  (hole) file, so **on every host OS (Linux/macOS/Windows, no `mkfs.ext4` or
+  other tool needed)** a fresh workspace allocates only **~6-25 MiB** on disk;
+  the remaining 16 GiB stays a hole that is allocated as the guest writes
+  (`du` grows with usage, `du --apparent-size` stays 16 GiB). On Windows the
+  file is marked sparse (`FSCTL_SET_SPARSE`) before truncation; on Unix
+  truncation creates holes natively. For non-default `-disk-mb` sizes the host
+  `mkfs.ext4` is used (sparse truncate + `-m 0 -i 1M -J 4` for >=4 GiB); if it
+  is absent the 16 GiB template is used with a warning.
 - **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
   `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
 
