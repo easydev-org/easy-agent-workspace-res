@@ -48,9 +48,34 @@ openvmm --single-process
         --processors 1 --memory size=<mem>M,file=<dir>/mem.bin
         --pcie-root-complex rc0 --pcie-root-port rc0:rp0
         --virtio-blk file:<dir>/disk.raw,pcie_port=rp0
+        --pcie-root-port rc0:rp1 --virtio-net pcie_port=rp1:consomme
         --com1 listen=tcp:127.0.0.1:<free port> --com2 none --com3 none
         --log-file <dir>/openvmm.log
 ```
+
+### Networking
+
+By default each VM gets a `virtio-net` NIC on PCIe root port `rp1` backed by
+OpenVMM's **consomme** user-mode NAT (not slirp: a Rust split-TCP NAT that
+forwards through ordinary host sockets — no TAP/bridge/root needed on any
+host OS). Guest topology: `10.0.0.2/24`, gateway & DNS `10.0.0.1`, outbound
+only (host firewall/VPN/proxy apply because traffic uses host sockets).
+
+- On boot (and after resume/restore) the service configures `eth0` in the
+  guest with the static address, default route and `/etc/resolv.conf`.
+- `/etc/resolv.conf` gets `nameserver 10.0.0.1` (consomme forwards DNS queries
+  to the **host's resolver**, including its search domains and host-network
+  behaviour) plus the host's `/etc/resolv.conf` search list copied in, so
+  short names like `kubernetes.default.svc` resolve inside the VM exactly as
+  on the host. Override with `-guest-dns 10.96.0.10,...` and/or
+  `-guest-search a,b` (`WORKSPACE_GUEST_DNS` / `WORKSPACE_GUEST_SEARCH`).
+- `-net=false` (`Net: false`) boots an isolated VM with no NIC.
+- Resume/restore: OpenVMM's virtio-net does not come back in a state the guest
+  driver expects, so the service unbinds/rebinds the NIC's virtio-pci function
+  in the guest (via sysfs) after `resume` and after `--restore`, then re-applies
+  the address/routes/resolv.conf. Without this the link is up but packets are
+  dropped. Note: `tap` backend has the same post-restore problem and is Linux
+  only, so consomme is the default everywhere.
 
 - Direct Linux boot (no UEFI/firmware). `--hv` is not needed: with
   `--pcie-root-port` + `--virtio-blk ...,pcie_port=rp0` the guest boots with
@@ -104,12 +129,13 @@ workspace-res \
   -root ~/.easy-agent/workspaces \
   -openvmm /path/to/openvmm -kernel /path/to/kernel -initrd /path/to/initrd.gz \
   [-hypervisor kvm|mshv|whp|hvf] [-mem-mib 1024] [-disk-mb 64] \
+  [-net=true] [-guest-dns 10.0.0.1] [-guest-search a,b] \
   [-freeze-idle 70s] [-snap-idle 10m] [-ui-dir path/to/ui] [-backend openvmm|fake]
 ```
 
 Environment equivalents: `OPENVMM_BIN`, `WORKSPACE_KERNEL`, `WORKSPACE_INITRD`,
-`WORKSPACE_ROOT`, `WORKSPACE_UI_DIR`, `OPENVMM_HYPERVISOR`, `NATS_URL`,
-`FILES_URL`.
+`WORKSPACE_ROOT`, `WORKSPACE_UI_DIR`, `OPENVMM_HYPERVISOR`, `WORKSPACE_GUEST_DNS`,
+`WORKSPACE_GUEST_SEARCH`, `NATS_URL`, `FILES_URL`.
 
 - Admin HTTP: `GET /healthz`, `GET /v1/workspaces`; UI bundle under
   `/res-ui/workspace-res/0.0.1/`.

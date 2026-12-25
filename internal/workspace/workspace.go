@@ -59,6 +59,22 @@ type Options struct {
 	// Hypervisor optionally forces an OpenVMM hypervisor backend
 	// (e.g. "kvm", "whp", "mshv", "hvf"); empty = OpenVMM auto-detect.
 	Hypervisor string
+	// Net attaches a virtio-net NIC on PCIe root port rc0:rp1 using the
+	// OpenVMM user-mode NAT backend "consomme" (guest 10.0.0.2/24, gateway and
+	// DNS 10.0.0.1, outbound only; host networking policies/VPN/proxy apply
+	// because Consomme forwards via host sockets and the host resolver).
+	// Enabled by default; set Net=false to boot an isolated VM.
+	Net *bool
+	// DNS optionally overrides the guest's DNS server(s) written to
+	// /etc/resolv.conf (e.g. a cluster DNS IP like 10.96.0.10 that the host
+	// can reach). When empty the guest uses Consomme's gateway DNS (10.0.0.1),
+	// which forwards to the host's resolver (including search domains).
+	DNS []string
+	// SearchDomains optionally overrides the DNS search domains written to
+	// /etc/resolv.conf. When empty the host's /etc/resolv.conf search list is
+	// copied into the guest at boot (so short Kubernetes service names resolve
+	// the same way as on the host).
+	SearchDomains []string
 }
 
 type Workspace struct {
@@ -75,7 +91,6 @@ type Workspace struct {
 	lastUse  time.Time
 	closed   bool
 	reaperOn bool
-	replOn   bool
 	limitCmd *exec.Cmd
 
 	rpcMu   sync.Mutex
@@ -240,6 +255,13 @@ func (w *Workspace) Start(ctx context.Context) error {
 			w.state = "running"
 			w.lastUse = time.Now()
 			w.mu.Unlock()
+			// The virtio-net device needs a guest-side rebind after a pause
+			// (same as after a snapshot restore), otherwise packets are dropped.
+			if w.netEnabled() {
+				cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				_ = w.configureGuestNetwork(cctx, true)
+				cancel()
+			}
 			return nil
 		}
 		w.state = "new"
@@ -333,6 +355,12 @@ func (w *Workspace) openvmmArgs(restore bool, serialPort int) []string {
 		"--com3", "none",
 		"--log-file", w.logPath(),
 	}
+	if w.netEnabled() {
+		args = append(args,
+			"--pcie-root-port", "rc0:rp1",
+			"--virtio-net", "pcie_port=rp1:consomme",
+		)
+	}
 	if restore {
 		args = append(args, "--memory", "size="+strconv.Itoa(w.opt.MemMiB)+"M")
 		args = append(args, "--restore", "path="+w.snapDir()+",kind=same-vm")
@@ -343,6 +371,87 @@ func (w *Workspace) openvmmArgs(restore bool, serialPort int) []string {
 		args = append(args, "--hypervisor", w.opt.Hypervisor)
 	}
 	return args
+}
+
+// netEnabled reports whether a virtio-net (consomme) NIC is attached.
+func (w *Workspace) netEnabled() bool {
+	return w.opt.Net == nil || *w.opt.Net
+}
+
+// guestDNSConfig builds the /etc/resolv.conf content for the guest.
+func (w *Workspace) guestDNSConfig() string {
+	nameservers := w.opt.DNS
+	if len(nameservers) == 0 {
+		nameservers = []string{"10.0.0.1"} // Consomme gateway DNS -> host resolver
+	}
+	search := w.opt.SearchDomains
+	if len(search) == 0 {
+		search = hostSearchDomains()
+	}
+	var b strings.Builder
+	for _, ns := range nameservers {
+		fmt.Fprintf(&b, "nameserver %s\n", ns)
+	}
+	if len(search) > 0 {
+		fmt.Fprintf(&b, "search %s\n", strings.Join(search, " "))
+	}
+	b.WriteString("options ndots:5\n")
+	return b.String()
+}
+
+// hostSearchDomains reads the host's DNS search list from /etc/resolv.conf.
+func hostSearchDomains() []string {
+	raw, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && strings.EqualFold(f[0], "search") {
+			return f[1:]
+		}
+	}
+	return nil
+}
+
+// configureGuestNetwork brings up eth0 in the guest, configures the static
+// Consomme address (10.0.0.2/24, gateway 10.0.0.1) and writes /etc/resolv.conf
+// with the host's search domains (or overrides). It runs best-effort right
+// after guestd is ready, before the first real request is served.
+//
+// After a snapshot restore the OpenVMM virtio-net device state is restored
+// (queues/rings) but the guest driver's view no longer matches it, so packets
+// are silently dropped. Unbinding and rebinding the NIC's virtio-pci function
+// re-initialises the device in the guest and connectivity comes back.
+func (w *Workspace) configureGuestNetwork(ctx context.Context, restore bool) error {
+	if !w.netEnabled() {
+		return nil
+	}
+	// Base64 the resolv.conf so quoting/newlines survive the shell.
+	dnsCfg := base64.StdEncoding.EncodeToString([]byte(w.guestDNSConfig()))
+	script := ""
+	if restore {
+		// /sys/class/net/eth0/device link resolves to .../virtioN (the virtio
+		// bus device), so find the PCI address via /sys/bus/pci/devices.
+		script += "d=; for p in /sys/bus/pci/devices/0000:*; do " +
+			"if [ -d $p/virtio1/net/eth0 ] || [ -d $p/virtio0/net/eth0 ]; then d=$(basename $p); break; fi; done; " +
+			"if [ -n \"$d\" ]; then " +
+			"echo $d > /sys/bus/pci/drivers/virtio-pci/unbind 2>/dev/null; sleep 1; " +
+			"echo $d > /sys/bus/pci/drivers/virtio-pci/bind 2>/dev/null; sleep 2; fi; "
+	}
+	script += "ip link set eth0 up 2>/dev/null; " +
+		"ip addr add 10.0.0.2/24 dev eth0 2>/dev/null; " +
+		"ip route add default via 10.0.0.1 2>/dev/null; " +
+		"ip neigh flush all 2>/dev/null; " +
+		"mkdir -p /etc; echo " + dnsCfg + " | base64 -d > /etc/resolv.conf"
+	resp, err := w.call(ctx, guestReq{OP: "exec", Cmd: script, TimeoutS: 15})
+	if err != nil {
+		return err
+	}
+	if !resp.OK && resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	return nil
 }
 
 func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
@@ -371,12 +480,12 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 		return err
 	}
 	defer logf.Close()
-	// stdin is the OpenVMM interactive console/REPL. With a non-terminal stdin
-	// OpenVMM first forwards bytes to the guest serial console; a single Ctrl-Q
-	// (0x11) switches it permanently to REPL mode, where lines like "pause",
-	// "resume" and "save-snapshot <dir>" are executed. Keeping the write end
-	// open also ties OpenVMM's lifetime to ours: if workspace-res dies, stdin
-	// hits EOF and OpenVMM exits.
+	// stdin is the OpenVMM interactive REPL (the guest-console stdin bridge
+	// only exists when a serial port is bound to "console", which we do not
+	// use: COM1 is a TCP listener). Lines like "pause", "resume" and
+	// "save-snapshot <dir>" are executed. Keeping the write end open also ties
+	// OpenVMM's lifetime to ours: if workspace-res dies, stdin hits EOF and
+	// OpenVMM exits.
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		return err
@@ -412,6 +521,9 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if err := w.waitReady(ctx, 25*time.Second); err != nil {
 		w.killLocked()
 		return err
+	}
+	if err := w.configureGuestNetwork(ctx, restore); err != nil {
+		slog.Warn("guest network setup failed", "id", w.id, "err", err)
 	}
 	go w.limitCPU(cmd)
 	return nil
@@ -590,15 +702,25 @@ func (w *Workspace) Freeze() error {
 // Resume unpauses a frozen VM.
 func (w *Workspace) Resume() error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.state != "frozen" {
+		w.mu.Unlock()
 		return nil
 	}
 	if err := w.replLocked("resume"); err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	w.state = "running"
 	w.lastUse = time.Now()
+	w.mu.Unlock()
+	// Re-initialise the guest NIC after pause/resume: OpenVMM's virtio-net
+	// device does not resume in a state the guest driver expects, so packets
+	// are dropped until the guest driver rebinds the PCI function.
+	if w.netEnabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = w.configureGuestNetwork(ctx, true)
+	}
 	return nil
 }
 
@@ -606,15 +728,10 @@ func (w *Workspace) replLocked(line string) error {
 	if w.stdin == nil {
 		return errors.New("workspace not running")
 	}
-	// OpenVMM's non-terminal stdin starts in guest-console forwarding mode and
-	// switches to the REPL when it sees Ctrl-Q (0x11). Send the marker together
-	// with the first command so the switch and the command are in one read.
-	prefix := ""
-	if !w.replOn {
-		prefix = "\x11"
-		w.replOn = true
-	}
-	_, err := io.WriteString(w.stdin, prefix+line+"\n")
+	// stdin is the interactive REPL directly: the guest-console stdin bridge
+	// (console_in) only exists when a serial port is bound to "console", and
+	// we bind COM1 to a TCP listener (and optionally virtio-console) instead.
+	_, err := io.WriteString(w.stdin, line+"\n")
 	return err
 }
 

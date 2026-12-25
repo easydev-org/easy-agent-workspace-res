@@ -33,21 +33,24 @@ const serviceID = "workspace-res"
 
 func main() {
 	var (
-		addr       = flag.String("addr", ":8090", "admin/debug HTTP listen address")
-		natsURL    = flag.String("nats", envOr("NATS_URL", "nats://127.0.0.1:4222"), "NATS URL")
-		filesURL   = flag.String("files-url", envOr("FILES_URL", "http://127.0.0.1:8080"), "public file service base URL")
-		root       = flag.String("root", envOr("WORKSPACE_ROOT", defaultRoot()), "workspace data root")
-		openvmm    = flag.String("openvmm", envOr("OPENVMM_BIN", "openvmm"), "path to the openvmm executable")
-		kernel     = flag.String("kernel", envOr("WORKSPACE_KERNEL", ""), "guest kernel image (linux direct boot)")
-		initrd     = flag.String("initrd", envOr("WORKSPACE_INITRD", ""), "guest initramfs (guestd + busybox)")
-		hypervisor = flag.String("hypervisor", envOr("OPENVMM_HYPERVISOR", ""), "force an OpenVMM hypervisor backend: kvm|mshv|whp|hvf (default: auto by host OS)")
-		freezeIdle = flag.Duration("freeze-idle", 70*time.Second, "pause VM after this idle period")
-		snapIdle   = flag.Duration("snap-idle", 10*time.Minute, "snapshot the VM after this longer idle period (0 disables)")
-		vcpu       = flag.Int64("vcpu-millis", 500, "CPU quota in millicores per VM (best effort via cpulimit)")
-		mem        = flag.Int("mem-mib", 1024, "memory per VM in MiB")
-		diskMB     = flag.Int("disk-mb", 64, "persistent disk size per VM in MiB (64 = embedded image)")
-		uiDir      = flag.String("ui-dir", envOr("WORKSPACE_UI_DIR", ""), "directory of the UI bundle (served at /res-ui/workspace-res/0.0.1/)")
-		backend    = flag.String("backend", "openvmm", "workspace backend: openvmm | fake")
+		addr        = flag.String("addr", ":8090", "admin/debug HTTP listen address")
+		natsURL     = flag.String("nats", envOr("NATS_URL", "nats://127.0.0.1:4222"), "NATS URL")
+		filesURL    = flag.String("files-url", envOr("FILES_URL", "http://127.0.0.1:8080"), "public file service base URL")
+		root        = flag.String("root", envOr("WORKSPACE_ROOT", defaultRoot()), "workspace data root")
+		openvmm     = flag.String("openvmm", envOr("OPENVMM_BIN", "openvmm"), "path to the openvmm executable")
+		kernel      = flag.String("kernel", envOr("WORKSPACE_KERNEL", ""), "guest kernel image (linux direct boot)")
+		initrd      = flag.String("initrd", envOr("WORKSPACE_INITRD", ""), "guest initramfs (guestd + busybox)")
+		hypervisor  = flag.String("hypervisor", envOr("OPENVMM_HYPERVISOR", ""), "force an OpenVMM hypervisor backend: kvm|mshv|whp|hvf (default: auto by host OS)")
+		freezeIdle  = flag.Duration("freeze-idle", 70*time.Second, "pause VM after this idle period")
+		snapIdle    = flag.Duration("snap-idle", 10*time.Minute, "snapshot the VM after this longer idle period (0 disables)")
+		vcpu        = flag.Int64("vcpu-millis", 500, "CPU quota in millicores per VM (best effort via cpulimit)")
+		mem         = flag.Int("mem-mib", 1024, "memory per VM in MiB")
+		diskMB      = flag.Int("disk-mb", 64, "persistent disk size per VM in MiB (64 = embedded image)")
+		uiDir       = flag.String("ui-dir", envOr("WORKSPACE_UI_DIR", ""), "directory of the UI bundle (served at /res-ui/workspace-res/0.0.1/)")
+		backend     = flag.String("backend", "openvmm", "workspace backend: openvmm | fake")
+		netOn       = flag.Bool("net", true, "attach a virtio-net NIC using OpenVMM consomme user-mode NAT (guest 10.0.0.2/24, gw/DNS 10.0.0.1, outbound only); false = isolated VM")
+		guestDNS    = flag.String("guest-dns", envOr("WORKSPACE_GUEST_DNS", ""), "comma-separated DNS server(s) written to the guest /etc/resolv.conf (default: 10.0.0.1 = Consomme gateway -> host resolver)")
+		guestSearch = flag.String("guest-search", envOr("WORKSPACE_GUEST_SEARCH", ""), "comma-separated DNS search domains for the guest (default: copy the host /etc/resolv.conf search list)")
 	)
 	flag.Parse()
 
@@ -73,6 +76,7 @@ func main() {
 			Root: *root, OpenVMM: *openvmm, KernelPath: *kernel, InitrdPath: *initrd,
 			DiskSizeMB: *diskMB, VCPU: *vcpu, MemMiB: *mem,
 			FreezeIdle: *freezeIdle, SnapIdle: *snapIdle, Hypervisor: *hypervisor,
+			Net: netOn, DNS: splitCSV(*guestDNS), SearchDomains: splitCSV(*guestSearch),
 		})
 		be = openvmmBE
 	}
@@ -134,6 +138,16 @@ func defaultRoot() string {
 		return "./workspaces"
 	}
 	return filepath.Join(home, ".easy-agent", "workspaces")
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func envOr(k, d string) string {
