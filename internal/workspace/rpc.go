@@ -58,13 +58,40 @@ func (w *Workspace) call(ctx context.Context, req guestReq) (guestResp, error) {
 	w.pending[req.ID] = ch
 	serial := w.serial
 	w.rpcMu.Unlock()
-	if serial == nil {
-		return guestResp{}, errors.New("workspace not running")
-	}
+	w.rpcMu2.Lock()
+	tcp := w.rpcConn
+	w.rpcMu2.Unlock()
 	raw, _ := json.Marshal(req)
-	line := "WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n"
-	if _, err := io.WriteString(serial, line); err != nil {
-		return guestResp{}, err
+	var line string
+	if tcp != nil {
+		// Fast path: plain JSON line over virtio-net (consomme hostfwd -> guestd:7777).
+		line = string(raw) + "\n"
+		w.rpcWriteMu.Lock()
+		_, werr := io.WriteString(tcp, line)
+		w.rpcWriteMu.Unlock()
+		if werr != nil {
+			// Connection dropped (e.g. NIC reset): fall back to serial for this
+			// call and let the next resume/reconnect restore the TCP path.
+			w.rpcMu2.Lock()
+			if w.rpcConn == tcp {
+				w.rpcConn = nil
+			}
+			w.rpcMu2.Unlock()
+			_ = tcp.Close()
+			tcp = nil
+		}
+	}
+	if tcp == nil {
+		if serial == nil {
+			return guestResp{}, errors.New("workspace not running")
+		}
+		line = "WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n"
+		w.rpcWriteMu.Lock()
+		_, werr := io.WriteString(serial, line)
+		w.rpcWriteMu.Unlock()
+		if werr != nil {
+			return guestResp{}, werr
+		}
 	}
 	select {
 	case resp, ok := <-ch:

@@ -85,11 +85,24 @@ only (host firewall/VPN/proxy apply because traffic uses host sockets).
   `--pcie-root-port` + `--virtio-blk ...,pcie_port=rp0` the guest boots with
   plain PCIe devices (the earlier `partition does not support VPCI devices`
   error only happened when virtio-blk was attached through VMBus/VPCI).
-- **Guest control channel**: `guestd` is PID 1 inside the initramfs and speaks
-  line-framed `WSP:<base64(JSON)>` over `ttyS0`. The host connects to the
-  `--com1 listen=tcp:...` socket and exchanges request/response frames. The
-  serial console kernel log is ignored by the parser (frames are located by
-  the `WSP:` prefix).
+- **Guest control channel (two transports, same protocol)**: `guestd` is PID 1
+  inside the initramfs and serves one line-oriented JSON request/response
+  protocol (`exec`, `read_file`, `write_file`, `list`, `stat`, `ping`) on:
+  - **TCP `10.0.0.2:7777` over virtio-net (fast path, default)**: OpenVMM's
+    `--virtio-net ...:consomme:hostfwd=tcp:127.0.0.1:<port>-:7777` forwards a
+    host-local port to guestd. All workspace methods (exec/list/stat/read/write
+    and therefore upload_file/download_file) go over this channel, ~100 MiB/s.
+  - **Serial `ttyS0` (`WSP:<base64(JSON)>`, fallback)**: always present (used
+    during boot before eth0 is configured, when `-net=false`, or if the TCP
+    channel cannot be established / drops). The host connects to
+    `--com1 listen=tcp:...`, ignores kernel log noise (frames are located by
+    the `WSP:` prefix) and uses it as the fallback transport. Throughput of the
+    OpenVMM 16550 UART is ~100-150 KiB/s, which is only acceptable for small
+    requests.
+  - After `pause`/`resume` and after a snapshot restore the host drops the old
+    TCP connection, reconfigures the NIC over the serial channel and reconnects
+    the TCP channel (OpenVMM's virtio-net/consomme state does not survive a
+    pause without the guest-side bind/unbind).
 - **Pause / resume / snapshot**: OpenVMM's stdin is its interactive console/REPL.
   With a non-terminal stdin it first forwards bytes to the guest console; a
   single `0x11` (Ctrl-Q) switches it to REPL mode, where `pause`, `resume` and
@@ -117,14 +130,15 @@ only (host firewall/VPN/proxy apply because traffic uses host sockets).
   truncation creates holes natively. For non-default `-disk-mb` sizes the host
   `mkfs.ext4` is used (sparse truncate + `-m 0 -i 1M -J 4` for >=4 GiB); if it
   is absent the 16 GiB template is used with a warning.
-- **File transfer**: `upload_file`/`download_file` stream through the guest serial
-  channel in 32 KiB chunks (each guestd frame is a base64 JSON line; the emulated
-  16550 UART + line scanner make this ~50-100 KiB/s, so small/medium files are fine,
-  multi-hundred-MB files are slow). The core file service itself accepts up to
-  256 MiB per upload. Both methods are idempotent-friendly writes and run as
-  ordinary ARP invokes, so an Agent uses `invoke(resource_type="workspace",
-  resource_id="<ws>", method="upload_file", args={path, name?})` and gets the
-  `file_code` back in the resource result message.
+- **File transfer**: `upload_file`/`download_file` stream through the control
+  channel in 32 KiB chunks (base64 JSON). Over the TCP/virtio-net channel a
+  10 MiB upload takes ~1s and download ~0.2s (measured), so large files are
+  practical; on the serial fallback the 16550 UART limits throughput to
+  ~50-100 KiB/s. The core file service accepts up to 256 MiB per upload. Both
+  methods are ordinary ARP invokes, so an Agent uses
+  `invoke(resource_type="workspace", resource_id="<ws>", method="upload_file",
+  args={path, name?})` and gets the `file_code` back in the resource result
+  message.
 - **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
   `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
 

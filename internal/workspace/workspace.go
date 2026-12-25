@@ -86,18 +86,23 @@ type Workspace struct {
 	opt Options
 	dir string
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	serial   net.Conn
-	serialLn string
-	state    string // new | running | frozen | snapshotted | closed
-	lastUse  time.Time
-	busyMu   sync.Mutex
-	busy     int
-	closed   bool
-	reaperOn bool
-	limitCmd *exec.Cmd
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	serial     net.Conn
+	serialLn   string
+	rpcConn    net.Conn // fast control channel (guestd TCP 7777 via virtio-net hostfwd)
+	rpcAddr    string   // host 127.0.0.1:<hostfwd port>
+	rpcMu2     sync.Mutex
+	rpcWriteMu sync.Mutex
+	serialOn   bool   // rpcConn active; otherwise serial fallback
+	state      string // new | running | frozen | snapshotted | closed
+	lastUse    time.Time
+	busyMu     sync.Mutex
+	busy       int
+	closed     bool
+	reaperOn   bool
+	limitCmd   *exec.Cmd
 
 	rpcMu   sync.Mutex
 	pending map[int64]chan guestResp
@@ -336,9 +341,13 @@ func (w *Workspace) Start(ctx context.Context) error {
 			w.mu.Unlock()
 			// The virtio-net device needs a guest-side rebind after a pause
 			// (same as after a snapshot restore), otherwise packets are dropped.
+			// The old TCP control connection is dead after the pause, so drop it
+			// first: reconfiguration runs over serial, then TCP is reconnected.
 			if w.netEnabled() {
+				w.dropRPC()
 				cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				_ = w.configureGuestNetwork(cctx, true)
+				_ = w.connectRPC(cctx, 5*time.Second)
 				cancel()
 			}
 			return nil
@@ -419,7 +428,7 @@ func (w *Workspace) startReaperLocked() {
 
 // openvmmArgs builds the OpenVMM command line for a cold boot or a restore.
 // Both use identical boot/device flags (required by OpenVMM snapshots).
-func (w *Workspace) openvmmArgs(restore bool, serialPort int) []string {
+func (w *Workspace) openvmmArgs(restore bool, serialPort, rpcPort int) []string {
 	args := []string{
 		"--single-process",
 		"--kernel", w.opt.KernelPath,
@@ -435,9 +444,17 @@ func (w *Workspace) openvmmArgs(restore bool, serialPort int) []string {
 		"--log-file", w.logPath(),
 	}
 	if w.netEnabled() {
+		// The virtio-net NIC is also the fast control channel: consomme
+		// forwards host 127.0.0.1:<rpcPort> to guestd's TCP control server on
+		// port 7777 (exec/list/read/write/upload/download run over this instead
+		// of the ~150 KiB/s 16550 UART).
+		netArg := "pcie_port=rp1:consomme"
+		if rpcPort > 0 {
+			netArg += ":hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rpcPort) + "-:7777"
+		}
 		args = append(args,
 			"--pcie-root-port", "rc0:rp1",
-			"--virtio-net", "pcie_port=rp1:consomme",
+			"--virtio-net", netArg,
 		)
 	}
 	if restore {
@@ -550,7 +567,13 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if err != nil {
 		return err
 	}
-	args := w.openvmmArgs(restore, port)
+	rpcPort := 0
+	if w.netEnabled() {
+		if p2, perr := freeTCPPort(); perr == nil {
+			rpcPort = p2
+		}
+	}
+	args := w.openvmmArgs(restore, port, rpcPort)
 	cmd := exec.Command(w.opt.OpenVMM, args...)
 	cmd.Env = os.Environ()
 	cmd.Dir = w.dir
@@ -604,8 +627,123 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if err := w.configureGuestNetwork(ctx, restore); err != nil {
 		slog.Warn("guest network setup failed", "id", w.id, "err", err)
 	}
+	if rpcPort > 0 {
+		w.rpcAddr = fmt.Sprintf("127.0.0.1:%d", rpcPort)
+		if err := w.connectRPC(ctx, 10*time.Second); err != nil {
+			slog.Warn("guest tcp control channel unavailable; using serial fallback", "id", w.id, "err", err)
+		}
+	}
 	go w.limitCPU(cmd)
 	return nil
+}
+
+// dropRPC closes the TCP control connection and clears it, so the next calls
+// use the serial fallback until connectRPC is called again. Used around
+// pause/resume: the consomme flow does not survive a VM pause.
+func (w *Workspace) dropRPC() {
+	w.rpcMu2.Lock()
+	c := w.rpcConn
+	w.rpcConn = nil
+	w.rpcMu2.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+// connectRPC dials guestd's TCP control server through the consomme hostfwd
+// and switches the control channel to it (serial stays as fallback).
+func (w *Workspace) connectRPC(ctx context.Context, timeout time.Duration) error {
+	addr := w.rpcAddr
+	if addr == "" {
+		return errors.New("no rpc address")
+	}
+	deadline := time.Now().Add(timeout)
+	var conn net.Conn
+	var connBR *bufio.Reader
+	var lastErr error
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+		if err == nil {
+			// Probe with a ping to be sure guestd is listening and speaking JSON.
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			br, perr := probeRPCConn(c)
+			if perr == nil {
+				_ = c.SetDeadline(time.Time{})
+				conn = c
+				connBR = br
+				break
+			}
+			lastErr = perr
+			_ = c.Close()
+		} else {
+			lastErr = err
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if conn == nil {
+		if lastErr == nil {
+			lastErr = errors.New("timeout")
+		}
+		return lastErr
+	}
+	w.rpcMu2.Lock()
+	old := w.rpcConn
+	w.rpcConn = conn
+	w.rpcMu2.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	go w.readRPC(conn, connBR)
+	return nil
+}
+
+// probeRPCConn sends one ping request line and waits for the JSON response.
+func probeRPCConn(c net.Conn) (*bufio.Reader, error) {
+	req := guestReq{ID: 0, OP: "ping"}
+	raw, _ := json.Marshal(req)
+	if _, err := c.Write(append(raw, '\n')); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReaderSize(c, 64*1024)
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return nil, err
+	}
+	var resp guestResp
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return nil, err
+	}
+	if !resp.OK {
+		return nil, errors.New("ping not ok")
+	}
+	return br, nil
+}
+
+// readRPC reads plain JSON response lines from the TCP control connection.
+func (w *Workspace) readRPC(c net.Conn, br *bufio.Reader) {
+	sc := bufio.NewScanner(br)
+	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var resp guestResp
+		if json.Unmarshal([]byte(line), &resp) != nil {
+			continue
+		}
+		w.dispatchResp(resp)
+	}
+	w.rpcMu2.Lock()
+	if w.rpcConn == c {
+		w.rpcConn = nil
+	}
+	w.rpcMu2.Unlock()
 }
 
 func freeTCPPort() (int, error) {
@@ -699,14 +837,18 @@ func (w *Workspace) readSerial(r io.Reader) {
 			}
 			continue
 		}
-		w.rpcMu.Lock()
-		ch := w.pending[resp.ID]
-		w.rpcMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- resp:
-			default:
-			}
+		w.dispatchResp(resp)
+	}
+}
+
+func (w *Workspace) dispatchResp(resp guestResp) {
+	w.rpcMu.Lock()
+	ch := w.pending[resp.ID]
+	w.rpcMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- resp:
+		default:
 		}
 	}
 }
@@ -743,6 +885,12 @@ func (w *Workspace) killLocked() {
 		_ = w.limitCmd.Process.Kill()
 		w.limitCmd = nil
 	}
+	w.rpcMu2.Lock()
+	if w.rpcConn != nil {
+		_ = w.rpcConn.Close()
+		w.rpcConn = nil
+	}
+	w.rpcMu2.Unlock()
 	if w.serial != nil {
 		_ = w.serial.Close()
 		w.serial = nil
@@ -796,9 +944,11 @@ func (w *Workspace) Resume() error {
 	// device does not resume in a state the guest driver expects, so packets
 	// are dropped until the guest driver rebinds the PCI function.
 	if w.netEnabled() {
+		w.dropRPC()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = w.configureGuestNetwork(ctx, true)
+		_ = w.connectRPC(ctx, 5*time.Second)
 	}
 	return nil
 }
