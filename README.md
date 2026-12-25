@@ -27,7 +27,8 @@ architecture.
   (e.g. `workspace/ws-1` or just `ws-1`).
 - Single role `user` (level 10): can call every method and watch events.
 - Methods (`workspace.<method>`):
-  - `create` — create/start the VM (idempotent)
+  - `create` — create/start the VM (idempotent); fails if the virtio-net
+    control channel cannot be established
   - `status` — `{state: new|running|frozen|snapshotted, backend: openvmm, isolation: vm, hypervisor}`
   - `exec` — run a shell command in `/workspace` (`cmd`, `timeout_s`)
   - `read_file` / `write_file` / `list` / `stat` — file API inside `/workspace`
@@ -59,64 +60,23 @@ openvmm --single-process
 
 ### Networking
 
-By default each VM gets a `virtio-net` NIC on PCIe root port `rp1` backed by
-OpenVMM's **consomme** user-mode NAT (not slirp: a Rust split-TCP NAT that
-forwards through ordinary host sockets — no TAP/bridge/root needed on any
-host OS). Guest topology: `10.0.0.2/24`, gateway & DNS `10.0.0.1`, outbound
-only (host firewall/VPN/proxy apply because traffic uses host sockets).
+Every VM gets a `virtio-net` NIC on PCIe root port `rp1` backed by OpenVMM's
+**consomme** user-mode NAT (not slirp: a Rust split-TCP NAT that forwards
+through ordinary host sockets — no TAP/bridge/root needed on any host OS).
+Guest topology: `10.0.0.2/24`, gateway & DNS `10.0.0.1`, outbound only (host
+firewall/VPN/proxy apply because traffic uses host sockets). Network access is
+mandatory — it also carries the control channel.
 
-- On boot (and after resume/restore) the service configures `eth0` in the
-  guest with the static address, default route and `/etc/resolv.conf`.
-- `/etc/resolv.conf` gets `nameserver 10.0.0.1` (consomme forwards DNS queries
-  to the **host's resolver**, including its search domains and host-network
-  behaviour) plus the host's `/etc/resolv.conf` search list copied in, so
-  short names like `kubernetes.default.svc` resolve inside the VM exactly as
-  on the host. Override with `-guest-dns 10.96.0.10,...` and/or
-  `-guest-search a,b` (`WORKSPACE_GUEST_DNS` / `WORKSPACE_GUEST_SEARCH`).
-- `-net=false` (`Net: false`) boots an isolated VM with no NIC.
-- Resume/restore: OpenVMM's virtio-net does not come back in a state the guest
-  driver expects, so the service unbinds/rebinds the NIC's virtio-pci function
-  in the guest (via sysfs) after `resume` and after `--restore`, then re-applies
-  the address/routes/resolv.conf. Without this the link is up but packets are
-  dropped. Note: `tap` backend has the same post-restore problem and is Linux
-  only, so consomme is the default everywhere.
+- The guest `/etc/resolv.conf` is passed on the kernel cmdline (base64):
+  `nameserver 10.0.0.1` (consumme forwards DNS queries to the **host's
+  resolver**, including search domains / corporate VPN behaviour) plus the
+  host's `/etc/resolv.conf` search list copied in, so short names like
+  `kubernetes.default.svc` resolve inside the VM exactly as on the host.
+  Override with `-guest-dns 10.96.0.10,...` and/or `-guest-search a,b`
+  (`WORKSPACE_GUEST_DNS` / `WORKSPACE_GUEST_SEARCH`).
+- The `hostfwd` port used for the control channel is a fresh random loopback
+  port per VM start.
 
-- Direct Linux boot (no UEFI/firmware). `--hv` is not needed: with
-  `--pcie-root-port` + `--virtio-blk ...,pcie_port=rp0` the guest boots with
-  plain PCIe devices (the earlier `partition does not support VPCI devices`
-  error only happened when virtio-blk was attached through VMBus/VPCI).
-- **Guest control channel (two transports, same protocol)**: `guestd` is PID 1
-  inside the initramfs and serves one line-oriented JSON request/response
-  protocol (`exec`, `read_file`, `write_file`, `list`, `stat`, `ping`) on:
-  - **TCP `10.0.0.2:7777` over virtio-net (fast path, default)**: OpenVMM's
-    `--virtio-net ...:consomme:hostfwd=tcp:127.0.0.1:<port>-:7777` forwards a
-    host-local port to guestd. All workspace methods (exec/list/stat/read/write
-    and therefore upload_file/download_file) go over this channel, ~100 MiB/s.
-  - **Serial `ttyS0` (`WSP:<base64(JSON)>`, fallback)**: always present (used
-    during boot before eth0 is configured, when `-net=false`, or if the TCP
-    channel cannot be established / drops). The host connects to
-    `--com1 listen=tcp:...`, ignores kernel log noise (frames are located by
-    the `WSP:` prefix) and uses it as the fallback transport. Throughput of the
-    OpenVMM 16550 UART is ~100-150 KiB/s, which is only acceptable for small
-    requests.
-  - After `pause`/`resume` and after a snapshot restore the host drops the old
-    TCP connection, reconfigures the NIC over the serial channel and reconnects
-    the TCP channel (OpenVMM's virtio-net/consomme state does not survive a
-    pause without the guest-side bind/unbind).
-- **Pause / resume / snapshot**: OpenVMM's stdin is its interactive console/REPL.
-  With a non-terminal stdin it first forwards bytes to the guest console; a
-  single `0x11` (Ctrl-Q) switches it to REPL mode, where `pause`, `resume` and
-  `save-snapshot <dir>` are executed. The service keeps the write end of that
-  pipe open, so if `workspace-res` dies OpenVMM gets EOF and exits.
-  `save-snapshot` requires `--memory size=...,file=<mem.bin>`; restoring uses
-  `--restore path=<snap dir>,kind=same-vm` with the same boot/device flags
-  (and `--memory size=...` only — the restore flag implies the snapshot's
-  file-backed memory). A restored VM starts paused, so the service sends
-  `resume` right away. Snapshots are one-shot: after a restore the snapshot
-  directory is removed and the running VM owns the state.
-- **Idle handling**: after `-freeze-idle` (default 70s) the VM is paused
-  (`freeze`); after `-snap-idle` (default 10m, `0` disables) a snapshot is saved
-  and OpenVMM stopped. The next call restores (or cold-boots) transparently.
 - **Persistent disk**: `disk.raw`, a **sparse raw ext4 image, 16 GiB capacity by
   default** (`-disk-mb 16384`). By default it is materialized from an embedded
   sparse template of a freshly formatted empty 16 GiB ext4
@@ -164,7 +124,7 @@ workspace-res \
   -root ~/.easy-agent/workspaces \
   -openvmm /path/to/openvmm -kernel /path/to/kernel -initrd /path/to/initrd.gz \
   [-hypervisor kvm|mshv|whp|hvf] [-mem-mib 1024] [-disk-mb 16384] \
-  [-net=true] [-guest-dns 10.0.0.1] [-guest-search a,b] \
+  [-guest-dns 10.0.0.1] [-guest-search a,b] \
   [-freeze-idle 70s] [-snap-idle 10m] [-ui-dir path/to/ui] [-backend openvmm|fake]
 ```
 

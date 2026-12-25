@@ -18,13 +18,4 @@ func TestGuestDNSConfig(t *testing.T) {
 	if got != want {
 		t.Fatalf("override dns config:\n got %q\nwant %q", got, want)
 	}
-	no := false
-	w = &Workspace{opt: Options{Net: &no}}
-	if w.netEnabled() {
-		t.Fatal("net should be disabled")
-	}
-	w = &Workspace{opt: Options{}}
-	if !w.netEnabled() {
-		t.Fatal("net should be enabled by default")
-	}
 }

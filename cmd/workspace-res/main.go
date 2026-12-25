@@ -48,7 +48,6 @@ func main() {
 		diskMB      = flag.Int("disk-mb", 16384, "persistent disk capacity per VM in MiB (default 16 GiB, sparse raw ext4: host only pays for written blocks)")
 		uiDir       = flag.String("ui-dir", envOr("WORKSPACE_UI_DIR", ""), "directory of the UI bundle (served at /res-ui/workspace-res/0.0.1/)")
 		backend     = flag.String("backend", "openvmm", "workspace backend: openvmm | fake")
-		netOn       = flag.Bool("net", true, "attach a virtio-net NIC using OpenVMM consomme user-mode NAT (guest 10.0.0.2/24, gw/DNS 10.0.0.1, outbound only); false = isolated VM")
 		guestDNS    = flag.String("guest-dns", envOr("WORKSPACE_GUEST_DNS", ""), "comma-separated DNS server(s) written to the guest /etc/resolv.conf (default: 10.0.0.1 = Consomme gateway -> host resolver)")
 		guestSearch = flag.String("guest-search", envOr("WORKSPACE_GUEST_SEARCH", ""), "comma-separated DNS search domains for the guest (default: copy the host /etc/resolv.conf search list)")
 	)
@@ -76,7 +75,7 @@ func main() {
 			Root: *root, OpenVMM: *openvmm, KernelPath: *kernel, InitrdPath: *initrd,
 			DiskSizeMB: *diskMB, VCPU: *vcpu, MemMiB: *mem,
 			FreezeIdle: *freezeIdle, SnapIdle: *snapIdle, Hypervisor: *hypervisor,
-			Net: netOn, DNS: splitCSV(*guestDNS), SearchDomains: splitCSV(*guestSearch),
+			DNS: splitCSV(*guestDNS), SearchDomains: splitCSV(*guestSearch),
 		})
 		be = openvmmBE
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -42,7 +43,7 @@ type guestFile struct {
 // call sends one request to guestd and waits for the matching response.
 func (w *Workspace) call(ctx context.Context, req guestReq) (guestResp, error) {
 	// Track in-flight guest requests without taking w.mu: call() is also used
-	// while spawnLocked/waitReady hold w.mu (no self-deadlock).
+	// while Snapshot holds w.mu.
 	w.busyMu.Lock()
 	w.busy++
 	w.busyMu.Unlock()
@@ -56,42 +57,26 @@ func (w *Workspace) call(ctx context.Context, req guestReq) (guestResp, error) {
 	req.ID = w.nextID
 	ch := make(chan guestResp, 1)
 	w.pending[req.ID] = ch
-	serial := w.serial
 	w.rpcMu.Unlock()
 	w.rpcMu2.Lock()
 	tcp := w.rpcConn
 	w.rpcMu2.Unlock()
-	raw, _ := json.Marshal(req)
-	var line string
-	if tcp != nil {
-		// Fast path: plain JSON line over virtio-net (consomme hostfwd -> guestd:7777).
-		line = string(raw) + "\n"
-		w.rpcWriteMu.Lock()
-		_, werr := io.WriteString(tcp, line)
-		w.rpcWriteMu.Unlock()
-		if werr != nil {
-			// Connection dropped (e.g. NIC reset): fall back to serial for this
-			// call and let the next resume/reconnect restore the TCP path.
-			w.rpcMu2.Lock()
-			if w.rpcConn == tcp {
-				w.rpcConn = nil
-			}
-			w.rpcMu2.Unlock()
-			_ = tcp.Close()
-			tcp = nil
-		}
-	}
 	if tcp == nil {
-		if serial == nil {
-			return guestResp{}, errors.New("workspace not running")
+		return guestResp{}, errors.New("workspace control channel not connected (virtio-net tcp 7777)")
+	}
+	raw, _ := json.Marshal(req)
+	line := string(raw) + "\n"
+	w.rpcWriteMu.Lock()
+	_, werr := io.WriteString(tcp, line)
+	w.rpcWriteMu.Unlock()
+	if werr != nil {
+		w.rpcMu2.Lock()
+		if w.rpcConn == tcp {
+			w.rpcConn = nil
 		}
-		line = "WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n"
-		w.rpcWriteMu.Lock()
-		_, werr := io.WriteString(serial, line)
-		w.rpcWriteMu.Unlock()
-		if werr != nil {
-			return guestResp{}, werr
-		}
+		w.rpcMu2.Unlock()
+		_ = tcp.Close()
+		return guestResp{}, fmt.Errorf("control channel write: %w", werr)
 	}
 	select {
 	case resp, ok := <-ch:

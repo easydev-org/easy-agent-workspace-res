@@ -1,16 +1,12 @@
 //go:build linux
 
 // guestd runs as PID 1 inside the workspace microVM. It mounts the
-// persistent ext4 disk at /workspace and serves a line-oriented JSON protocol
-// (one request per line, one response per line) on BOTH transports:
+// persistent ext4 disk at /workspace, configures the virtio-net interface
+// itself (from the workspace-res kernel cmdline) and serves the control
+// protocol exclusively over TCP on 10.0.0.2:7777 (virtio-net / consomme).
 //
-//   - TCP on 10.0.0.2:7777 (virtio-net / consomme): the fast control channel,
-//     used by workspace-res when the guest network is up.
-//   - The serial console ("WSP:" + base64(JSON) + "\n"): the always-present
-//     fallback channel (also used during boot before eth0 is configured).
-//
-// The same handler serves both, so exec/list/stat/read_file/write_file work
-// identically over either transport.
+// There is no serial fallback: the serial port is only the kernel console
+// (written to a log file on the host) and never carries requests.
 package main
 
 import (
@@ -26,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -63,36 +60,25 @@ type File struct {
 	Size  int64  `json:"size"`
 }
 
-const root = "/workspace"
+const (
+	root        = "/workspace"
+	guestIP     = "10.0.0.2"
+	guestCIDR   = "10.0.0.2/24"
+	gatewayIP   = "10.0.0.1"
+	listenAddr  = "0.0.0.0:7777"
+	busyboxPath = "/bin/busybox"
+)
 
-var outMu sync.Mutex
-
-// transportWriter is the destination for responses of one connection. Serial
-// connections use the "WSP:"+base64 framing; TCP connections use plain JSON
-// lines (both are line-oriented, so a scanner on the host side reads them the
-// same way).
+// transport is one client connection (always TCP).
 type transport struct {
-	w      *bufio.Writer
-	mu     *sync.Mutex
-	serial bool
-}
-
-func emitSerial(r Response) {
-	emitTo(&transport{w: bufio.NewWriter(os.Stdout), mu: &outMu, serial: true}, r)
+	w  *bufio.Writer
+	mu sync.Mutex
 }
 
 func emitTo(t *transport, r Response) {
 	raw, _ := json.Marshal(r)
-	var line []byte
-	if t.serial {
-		line = []byte("WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n")
-	} else {
-		line = append(raw, '\n')
-	}
+	line := append(raw, '\n')
 	t.mu.Lock()
-	// Write the whole frame: a single Write to the serial tty can be partial
-	// for large payloads (e.g. read_file of a multi-MB file), which would cut
-	// the frame and hang the host's line scanner forever.
 	_, _ = t.w.Write(line)
 	_ = t.w.Flush()
 	t.mu.Unlock()
@@ -107,10 +93,6 @@ func main() {
 	_ = unix.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
 	_ = os.MkdirAll(root, 0755)
 	_ = os.MkdirAll("/tmp", 0755)
-	// Wait briefly for the virtio-blk device to appear, then mount it. If the
-	// disk is missing/blank, keep the VM alive with an empty /workspace and
-	// report the problem through every request instead of hanging boot.
-	mounted := false
 	for i := 0; i < 50; i++ {
 		if _, err := os.Stat("/dev/vda"); err == nil {
 			break
@@ -118,68 +100,203 @@ func main() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if err := unix.Mount("/dev/vda", root, "ext4", 0, ""); err != nil {
-		emitSerial(Response{OK: false, Error: "mount /dev/vda: " + err.Error()})
-	} else {
-		mounted = true
+		fmt.Fprintln(os.Stderr, "guestd: mount /dev/vda:", err)
 	}
-	rawTerminal(0)
-	emitSerial(Response{Ready: true, OK: mounted})
 
-	// Start the TCP control server as soon as eth0 exists (the network is
-	// configured a moment later by workspace-res, which then connects here).
-	go tcpServer()
-	serveSerial()
+	resolv := resolvFromCmdline()
+	if err := configureNetwork(resolv, false); err != nil {
+		fmt.Fprintln(os.Stderr, "guestd: configure network:", err)
+	}
+	go networkWatchdog(resolv)
+	serveTCP()
 }
 
-// serveSerial reads WSP frames from the serial console (stdin/stdout).
-func serveSerial() {
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		i := strings.Index(line, "WSP:")
-		if i < 0 {
-			continue
+// resolvFromCmdline extracts ws.resolv=<base64> from /proc/cmdline. The host
+// passes the guest's /etc/resolv.conf this way (nameserver + search domains)
+// because there is no serial control channel.
+func resolvFromCmdline() string {
+	raw, _ := os.ReadFile("/proc/cmdline")
+	for _, f := range strings.Fields(string(raw)) {
+		if v, ok := strings.CutPrefix(f, "ws.resolv="); ok {
+			b, err := base64.StdEncoding.DecodeString(v)
+			if err == nil && len(b) > 0 {
+				return string(b)
+			}
 		}
-		payload := strings.TrimSpace(line[i+4:])
-		if sp := strings.IndexAny(payload, " \t\r"); sp >= 0 {
-			payload = payload[:sp]
-		}
-		raw, err := base64.StdEncoding.DecodeString(payload)
-		if err != nil {
-			continue
-		}
-		var req Request
-		if json.Unmarshal(raw, &req) != nil {
-			continue
-		}
-		go handleSerial(req)
 	}
+	return "nameserver 10.0.0.1\noptions ndots:5\n"
 }
 
-// tcpServer accepts control connections on 10.0.0.2:7777. It keeps retrying
-// the listen until the interface is up (eth0 appears only after virtio-net
-// probes), so it never depends on boot ordering.
-func tcpServer() {
-	const addr = "0.0.0.0:7777"
-	var ln net.Listener
-	for i := 0; i < 3000; i++ {
+func bb(args ...string) error {
+	cmd := exec.Command(busyboxPath, args...)
+	cmd.Env = []string{"PATH=/bin:/sbin:/usr/bin:/usr/sbin"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("busybox %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// configureNetwork brings up eth0 with the static consomme topology. When
+// restore is true the NIC's virtio-pci function is unbound and rebound first:
+// after a pause or a snapshot restore OpenVMM's virtio-net state no longer
+// matches what the guest driver expects and packets are dropped until the
+// driver re-initialises the device.
+func configureNetwork(resolv string, restore bool) error {
+	for i := 0; i < 300; i++ {
 		if _, err := os.Stat("/sys/class/net/eth0"); err == nil {
-			l, err := net.Listen("tcp", addr)
-			if err == nil {
-				ln = l
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if restore {
+		rebindNIC()
+	}
+	if err := bb("ip", "link", "set", "eth0", "up"); err != nil {
+		return err
+	}
+	// Adding an address/route that already exists is harmless (error ignored).
+	_ = bb("ip", "addr", "add", guestCIDR, "dev", "eth0")
+	_ = bb("ip", "route", "add", "default", "via", gatewayIP)
+	_ = os.MkdirAll("/etc", 0755)
+	_ = os.WriteFile("/etc/resolv.conf", []byte(resolv), 0644)
+	return nil
+}
+
+// rebindNIC unloads and reloads the virtio-net PCI function in the guest, then
+// waits for the interface to reappear. /sys/class/net/eth0/device links to
+// .../virtioN, so the PCI address is found via /sys/bus/pci/devices.
+func rebindNIC() {
+	pciAddr := ""
+	for i := 0; i < 50 && pciAddr == ""; i++ {
+		ents, _ := filepath.Glob("/sys/bus/pci/devices/0000:*")
+		for _, p := range ents {
+			if _, err := os.Stat(filepath.Join(p, "net", "eth0")); err != nil {
+				// virtio device dir is p/virtioN/net/eth0
+				if ms, _ := filepath.Glob(filepath.Join(p, "virtio*", "net", "eth0")); len(ms) > 0 {
+					pciAddr = filepath.Base(p)
+					break
+				}
+			}
+		}
+		if pciAddr == "" {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if pciAddr == "" {
+		return
+	}
+	_ = os.WriteFile("/sys/bus/pci/drivers/virtio-pci/unbind", []byte(pciAddr), 0)
+	time.Sleep(500 * time.Millisecond)
+	_ = os.WriteFile("/sys/bus/pci/drivers/virtio-pci/bind", []byte(pciAddr), 0)
+	for i := 0; i < 100; i++ {
+		if _, err := os.Stat("/sys/class/net/eth0"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+}
+
+// pingGateway sends one ICMP echo to the consomme gateway and waits for the
+// reply. Consomme answers gateway pings itself, so this tests the virtio-net
+// path (guest driver <-> consomme) without depending on host network/DNS.
+func pingGateway(timeout time.Duration) bool {
+	c, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	id := uint16(os.Getpid() & 0xffff)
+	msg := make([]byte, 8+8)
+	msg[0] = 8 // echo request
+	msg[1] = 0
+	msg[4] = byte(id >> 8)
+	msg[5] = byte(id)
+	msg[6] = 0
+	msg[7] = 1
+	copy(msg[8:], []byte("wd"))
+	// checksum
+	var sum uint32
+	for i := 0; i < len(msg); i += 2 {
+		sum += uint32(msg[i])<<8 | uint32(msg[i+1])
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	cs := ^uint16(sum)
+	msg[2] = byte(cs >> 8)
+	msg[3] = byte(cs)
+	dst := &net.IPAddr{IP: net.ParseIP(gatewayIP)}
+	if _, err := c.WriteTo(msg, dst); err != nil {
+		return false
+	}
+	_ = c.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 256)
+	for {
+		n, _, err := c.ReadFrom(buf)
+		if err != nil {
+			return false
+		}
+		if n >= 8 && buf[0] == 0 { // echo reply
+			return true
+		}
+	}
+}
+
+// networkWatchdog checks the virtio-net path periodically and re-initialises
+// the NIC when it breaks (after pause/resume, snapshot restore, or a NIC
+// glitch). This replaces the old serial-driven rebind.
+func networkWatchdog(resolv string) {
+	for {
+		time.Sleep(1500 * time.Millisecond)
+		if pingGateway(700 * time.Millisecond) {
+			continue
+		}
+		// Two more checks 300ms apart before deciding the virtio-net path is
+		// broken (avoids rebinding on a single lost packet).
+		ok := false
+		for i := 0; i < 2; i++ {
+			time.Sleep(300 * time.Millisecond)
+			if pingGateway(700 * time.Millisecond) {
+				ok = true
 				break
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		if ok {
+			continue
+		}
+		fmt.Fprintln(os.Stderr, "guestd: network watchdog: rebinding NIC")
+		if err := configureNetwork(resolv, true); err != nil {
+			fmt.Fprintln(os.Stderr, "guestd: watchdog configure:", err)
+		}
+	}
+}
+
+// serveTCP accepts control connections and serves JSON-line requests.
+func serveTCP() {
+	var ln net.Listener
+	for i := 0; i < 600; i++ {
+		if _, err := os.Stat("/sys/class/net/eth0"); err != nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		l, err := net.Listen("tcp", listenAddr)
+		if err == nil {
+			ln = l
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if ln == nil {
-		return
+		fmt.Fprintln(os.Stderr, "guestd: cannot listen on", listenAddr)
+		os.Exit(1)
 	}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			return
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		go serveConn(c)
 	}
@@ -187,7 +304,7 @@ func tcpServer() {
 
 func serveConn(c net.Conn) {
 	defer c.Close()
-	st := &transport{w: bufio.NewWriterSize(c, 256*1024), mu: &sync.Mutex{}, serial: false}
+	t := &transport{w: bufio.NewWriterSize(c, 256*1024)}
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -199,25 +316,8 @@ func serveConn(c net.Conn) {
 		if json.Unmarshal([]byte(line), &req) != nil {
 			continue
 		}
-		go handleT(st, req)
+		go handle(t, req)
 	}
-}
-
-func handleSerial(req Request) {
-	handleT(&transport{w: bufio.NewWriter(os.Stdout), mu: &outMu, serial: true}, req)
-}
-
-func rawTerminal(fd int) {
-	old, err := unix.IoctlGetTermios(fd, unix.TCGETS)
-	if err != nil {
-		return
-	}
-	t := *old
-	t.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG | unix.IEXTEN
-	t.Iflag &^= unix.ICRNL | unix.IXON
-	t.Cc[unix.VMIN] = 1
-	t.Cc[unix.VTIME] = 0
-	_ = unix.IoctlSetTermios(fd, unix.TCSETS, &t)
 }
 
 func safePath(p string) (string, error) {
@@ -232,7 +332,7 @@ func safePath(p string) (string, error) {
 	return full, nil
 }
 
-func handleT(trans *transport, req Request) {
+func handle(trans *transport, req Request) {
 	defer func() {
 		if r := recover(); r != nil {
 			emitTo(trans, Response{ID: req.ID, OK: false, Error: fmt.Sprint("panic: ", r)})
@@ -248,7 +348,7 @@ func handleT(trans *transport, req Request) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "/bin/busybox", "sh", "-c", req.Cmd)
+		cmd := exec.CommandContext(ctx, busyboxPath, "sh", "-c", req.Cmd)
 		cmd.Dir = root
 		cmd.Env = []string{"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/workspace", "PWD=/workspace"}
 		var buf bytes.Buffer
@@ -365,3 +465,4 @@ func handleT(trans *transport, req Request) {
 }
 
 var _ = unsafe.Pointer(nil)
+var _ = syscall.Getpid

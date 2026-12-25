@@ -1,7 +1,9 @@
 // Package workspace drives one OpenVMM microVM per workspace:
-// a persistent raw ext4 disk, an in-guest agent (guestd) over the serial
-// console (line-framed base64 JSON), pause-based freeze via the OpenVMM REPL
-// and a full snapshot / fast restore after a longer idle period.
+// a persistent raw ext4 disk, an in-guest agent (guestd) reached over
+// virtio-net (TCP 10.0.0.2:7777 via OpenVMM consomme hostfwd), pause-based
+// freeze via the OpenVMM REPL and a full snapshot / fast restore after a
+// longer idle period. Networking is mandatory: there is no serial data
+// channel (COM1 is only the kernel console log).
 //
 // The same code path runs on every OpenVMM host:
 //   - Linux x64/arm64   (KVM or MSHV)
@@ -63,12 +65,6 @@ type Options struct {
 	// Hypervisor optionally forces an OpenVMM hypervisor backend
 	// (e.g. "kvm", "whp", "mshv", "hvf"); empty = OpenVMM auto-detect.
 	Hypervisor string
-	// Net attaches a virtio-net NIC on PCIe root port rc0:rp1 using the
-	// OpenVMM user-mode NAT backend "consomme" (guest 10.0.0.2/24, gateway and
-	// DNS 10.0.0.1, outbound only; host networking policies/VPN/proxy apply
-	// because Consomme forwards via host sockets and the host resolver).
-	// Enabled by default; set Net=false to boot an isolated VM.
-	Net *bool
 	// DNS optionally overrides the guest's DNS server(s) written to
 	// /etc/resolv.conf (e.g. a cluster DNS IP like 10.96.0.10 that the host
 	// can reach). When empty the guest uses Consomme's gateway DNS (10.0.0.1),
@@ -89,13 +85,10 @@ type Workspace struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
-	serial     net.Conn
-	serialLn   string
-	rpcConn    net.Conn // fast control channel (guestd TCP 7777 via virtio-net hostfwd)
+	rpcConn    net.Conn // control channel: guestd TCP 7777 via virtio-net hostfwd
 	rpcAddr    string   // host 127.0.0.1:<hostfwd port>
 	rpcMu2     sync.Mutex
 	rpcWriteMu sync.Mutex
-	serialOn   bool   // rpcConn active; otherwise serial fallback
 	state      string // new | running | frozen | snapshotted | closed
 	lastUse    time.Time
 	busyMu     sync.Mutex
@@ -107,7 +100,6 @@ type Workspace struct {
 	rpcMu   sync.Mutex
 	pending map[int64]chan guestResp
 	nextID  int64
-	readyCh chan struct{}
 }
 
 type Status struct {
@@ -339,17 +331,13 @@ func (w *Workspace) Start(ctx context.Context) error {
 			w.state = "running"
 			w.lastUse = time.Now()
 			w.mu.Unlock()
-			// The virtio-net device needs a guest-side rebind after a pause
-			// (same as after a snapshot restore), otherwise packets are dropped.
-			// The old TCP control connection is dead after the pause, so drop it
-			// first: reconfiguration runs over serial, then TCP is reconnected.
-			if w.netEnabled() {
-				w.dropRPC()
-				cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				_ = w.configureGuestNetwork(cctx, true)
-				_ = w.connectRPC(cctx, 5*time.Second)
-				cancel()
-			}
+			// After a pause the old TCP connection is dead; guestd's network
+			// watchdog rebinds the NIC within a couple of seconds, then the
+			// host reconnects the TCP control channel.
+			w.dropRPC()
+			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = w.connectRPC(cctx, 15*time.Second)
+			cancel()
 			return nil
 		}
 		w.state = "new"
@@ -428,34 +416,30 @@ func (w *Workspace) startReaperLocked() {
 
 // openvmmArgs builds the OpenVMM command line for a cold boot or a restore.
 // Both use identical boot/device flags (required by OpenVMM snapshots).
-func (w *Workspace) openvmmArgs(restore bool, serialPort, rpcPort int) []string {
+func (w *Workspace) openvmmArgs(restore bool, rpcPort int) []string {
+	// The guest's /etc/resolv.conf is passed via the kernel cmdline (base64)
+	// because guestd configures the network itself from the cmdline (there is
+	// no serial control channel anymore).
+	resolv := base64.RawURLEncoding.EncodeToString([]byte(w.guestDNSConfig()))
+	netArg := "pcie_port=rp1:consomme"
+	if rpcPort > 0 {
+		netArg += ":hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rpcPort) + "-:7777"
+	}
 	args := []string{
 		"--single-process",
 		"--kernel", w.opt.KernelPath,
 		"--initrd", w.opt.InitrdPath,
-		"--cmdline", "console=ttyS0 reboot=k panic=1 init=/init quiet",
+		"--cmdline", "console=ttyS0 reboot=k panic=1 init=/init quiet ws.resolv=" + resolv,
 		"--processors", "1",
 		"--pcie-root-complex", "rc0",
 		"--pcie-root-port", "rc0:rp0",
+		"--pcie-root-port", "rc0:rp1",
 		"--virtio-blk", "file:" + w.diskPath() + ",pcie_port=rp0",
-		"--com1", "listen=tcp:127.0.0.1:" + strconv.Itoa(serialPort),
+		"--virtio-net", netArg,
+		"--com1", "file=" + filepath.Join(w.dir, "console.log"),
 		"--com2", "none",
 		"--com3", "none",
 		"--log-file", w.logPath(),
-	}
-	if w.netEnabled() {
-		// The virtio-net NIC is also the fast control channel: consomme
-		// forwards host 127.0.0.1:<rpcPort> to guestd's TCP control server on
-		// port 7777 (exec/list/read/write/upload/download run over this instead
-		// of the ~150 KiB/s 16550 UART).
-		netArg := "pcie_port=rp1:consomme"
-		if rpcPort > 0 {
-			netArg += ":hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rpcPort) + "-:7777"
-		}
-		args = append(args,
-			"--pcie-root-port", "rc0:rp1",
-			"--virtio-net", netArg,
-		)
 	}
 	if restore {
 		args = append(args, "--memory", "size="+strconv.Itoa(w.opt.MemMiB)+"M")
@@ -467,11 +451,6 @@ func (w *Workspace) openvmmArgs(restore bool, serialPort, rpcPort int) []string 
 		args = append(args, "--hypervisor", w.opt.Hypervisor)
 	}
 	return args
-}
-
-// netEnabled reports whether a virtio-net (consomme) NIC is attached.
-func (w *Workspace) netEnabled() bool {
-	return w.opt.Net == nil || *w.opt.Net
 }
 
 // guestDNSConfig builds the /etc/resolv.conf content for the guest.
@@ -510,46 +489,6 @@ func hostSearchDomains() []string {
 	return nil
 }
 
-// configureGuestNetwork brings up eth0 in the guest, configures the static
-// Consomme address (10.0.0.2/24, gateway 10.0.0.1) and writes /etc/resolv.conf
-// with the host's search domains (or overrides). It runs best-effort right
-// after guestd is ready, before the first real request is served.
-//
-// After a snapshot restore the OpenVMM virtio-net device state is restored
-// (queues/rings) but the guest driver's view no longer matches it, so packets
-// are silently dropped. Unbinding and rebinding the NIC's virtio-pci function
-// re-initialises the device in the guest and connectivity comes back.
-func (w *Workspace) configureGuestNetwork(ctx context.Context, restore bool) error {
-	if !w.netEnabled() {
-		return nil
-	}
-	// Base64 the resolv.conf so quoting/newlines survive the shell.
-	dnsCfg := base64.StdEncoding.EncodeToString([]byte(w.guestDNSConfig()))
-	script := ""
-	if restore {
-		// /sys/class/net/eth0/device link resolves to .../virtioN (the virtio
-		// bus device), so find the PCI address via /sys/bus/pci/devices.
-		script += "d=; for p in /sys/bus/pci/devices/0000:*; do " +
-			"if [ -d $p/virtio1/net/eth0 ] || [ -d $p/virtio0/net/eth0 ]; then d=$(basename $p); break; fi; done; " +
-			"if [ -n \"$d\" ]; then " +
-			"echo $d > /sys/bus/pci/drivers/virtio-pci/unbind 2>/dev/null; sleep 1; " +
-			"echo $d > /sys/bus/pci/drivers/virtio-pci/bind 2>/dev/null; sleep 2; fi; "
-	}
-	script += "ip link set eth0 up 2>/dev/null; " +
-		"ip addr add 10.0.0.2/24 dev eth0 2>/dev/null; " +
-		"ip route add default via 10.0.0.1 2>/dev/null; " +
-		"ip neigh flush all 2>/dev/null; " +
-		"mkdir -p /etc; echo " + dnsCfg + " | base64 -d > /etc/resolv.conf"
-	resp, err := w.call(ctx, guestReq{OP: "exec", Cmd: script, TimeoutS: 15})
-	if err != nil {
-		return err
-	}
-	if !resp.OK && resp.Error != "" {
-		return errors.New(resp.Error)
-	}
-	return nil
-}
-
 func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if err := Supported(); err != nil {
 		return err
@@ -563,17 +502,11 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if _, err := os.Stat(w.opt.InitrdPath); err != nil {
 		return fmt.Errorf("initrd: %w", err)
 	}
-	port, err := freeTCPPort()
+	rpcPort, err := freeTCPPort()
 	if err != nil {
 		return err
 	}
-	rpcPort := 0
-	if w.netEnabled() {
-		if p2, perr := freeTCPPort(); perr == nil {
-			rpcPort = p2
-		}
-	}
-	args := w.openvmmArgs(restore, port, rpcPort)
+	args := w.openvmmArgs(restore, rpcPort)
 	cmd := exec.Command(w.opt.OpenVMM, args...)
 	cmd.Env = os.Environ()
 	cmd.Dir = w.dir
@@ -582,12 +515,10 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 		return err
 	}
 	defer logf.Close()
-	// stdin is the OpenVMM interactive REPL (the guest-console stdin bridge
-	// only exists when a serial port is bound to "console", which we do not
-	// use: COM1 is a TCP listener). Lines like "pause", "resume" and
-	// "save-snapshot <dir>" are executed. Keeping the write end open also ties
-	// OpenVMM's lifetime to ours: if workspace-res dies, stdin hits EOF and
-	// OpenVMM exits.
+	// stdin is the OpenVMM interactive REPL (COM1 is a log file, so there is no
+	// guest-console stdin bridge): "pause", "resume" and "save-snapshot <dir>"
+	// are executed here. Keeping the write end open also ties OpenVMM's
+	// lifetime to ours: if workspace-res dies, stdin hits EOF and OpenVMM exits.
 	inR, inW, err := os.Pipe()
 	if err != nil {
 		return err
@@ -603,35 +534,19 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	_ = inR.Close()
 	w.cmd = cmd
 	w.stdin = inW
-	w.serialLn = fmt.Sprintf("127.0.0.1:%d", port)
+	w.rpcAddr = fmt.Sprintf("127.0.0.1:%d", rpcPort)
 	w.rpcMu.Lock()
 	w.pending = map[int64]chan guestResp{}
 	w.rpcMu.Unlock()
-	// Connect to the serial socket as soon as OpenVMM creates it.
-	conn, err := dialSerial(ctx, w.serialLn, 15*time.Second)
-	if err != nil {
-		w.killLocked()
-		return fmt.Errorf("connect serial: %w", err)
-	}
-	w.serial = conn
-	go w.readSerial(conn)
 	if restore {
 		// A restored VM comes back paused in the same state as at save time
-		// (paused right before save-snapshot), so resume it.
+		// (paused right before save-snapshot), so resume it. guestd's watchdog
+		// then rebinds the NIC; connectRPC waits for the TCP port to accept.
 		_ = w.replLocked("resume")
 	}
-	if err := w.waitReady(ctx, 25*time.Second); err != nil {
+	if err := w.connectRPC(ctx, 25*time.Second); err != nil {
 		w.killLocked()
-		return err
-	}
-	if err := w.configureGuestNetwork(ctx, restore); err != nil {
-		slog.Warn("guest network setup failed", "id", w.id, "err", err)
-	}
-	if rpcPort > 0 {
-		w.rpcAddr = fmt.Sprintf("127.0.0.1:%d", rpcPort)
-		if err := w.connectRPC(ctx, 10*time.Second); err != nil {
-			slog.Warn("guest tcp control channel unavailable; using serial fallback", "id", w.id, "err", err)
-		}
+		return fmt.Errorf("guest control channel (virtio-net tcp 7777) not ready: %w", err)
 	}
 	go w.limitCPU(cmd)
 	return nil
@@ -755,92 +670,6 @@ func freeTCPPort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-func dialSerial(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-		if err == nil {
-			return c, nil
-		}
-		lastErr = err
-		time.Sleep(30 * time.Millisecond)
-	}
-	if lastErr == nil {
-		lastErr = errors.New("timeout")
-	}
-	return nil, lastErr
-}
-
-// waitReady pings guestd until it answers: the startup "ready" frame may be
-// emitted before our serial connection attaches.
-func (w *Workspace) waitReady(ctx context.Context, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("guest did not become ready within %s", timeout)
-		}
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := w.call(cctx, guestReq{OP: "ping"})
-		cancel()
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(150 * time.Millisecond):
-		}
-	}
-}
-
-func (w *Workspace) readSerial(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		idx := strings.Index(line, "WSP:")
-		if idx < 0 {
-			continue
-		}
-		payload := strings.TrimSpace(line[idx+4:])
-		// The serial console may prefix kernel log text on the same line; take
-		// only the base64 token.
-		if sp := strings.IndexAny(payload, " \t\r"); sp >= 0 {
-			payload = payload[:sp]
-		}
-		raw, err := base64.StdEncoding.DecodeString(payload)
-		if err != nil {
-			continue
-		}
-		var resp guestResp
-		if json.Unmarshal(raw, &resp) != nil {
-			continue
-		}
-		if resp.Ready {
-			w.rpcMu.Lock()
-			ch := w.readyCh
-			w.rpcMu.Unlock()
-			if ch != nil {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
-			continue
-		}
-		w.dispatchResp(resp)
-	}
-}
-
 func (w *Workspace) dispatchResp(resp guestResp) {
 	w.rpcMu.Lock()
 	ch := w.pending[resp.ID]
@@ -891,10 +720,6 @@ func (w *Workspace) killLocked() {
 		w.rpcConn = nil
 	}
 	w.rpcMu2.Unlock()
-	if w.serial != nil {
-		_ = w.serial.Close()
-		w.serial = nil
-	}
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 		w.stdin = nil
@@ -926,7 +751,7 @@ func (w *Workspace) Freeze() error {
 	return nil
 }
 
-// Resume unpauses a frozen VM.
+// Resume unpauses a frozen VM and reconnects the TCP control channel.
 func (w *Workspace) Resume() error {
 	w.mu.Lock()
 	if w.state != "frozen" {
@@ -940,15 +765,13 @@ func (w *Workspace) Resume() error {
 	w.state = "running"
 	w.lastUse = time.Now()
 	w.mu.Unlock()
-	// Re-initialise the guest NIC after pause/resume: OpenVMM's virtio-net
-	// device does not resume in a state the guest driver expects, so packets
-	// are dropped until the guest driver rebinds the PCI function.
-	if w.netEnabled() {
-		w.dropRPC()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = w.configureGuestNetwork(ctx, true)
-		_ = w.connectRPC(ctx, 5*time.Second)
+	// The old TCP connection is dead after the pause; guestd's network watchdog
+	// rebinds the NIC, then connectRPC reconnects (waiting for it).
+	w.dropRPC()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := w.connectRPC(ctx, 20*time.Second); err != nil {
+		return fmt.Errorf("reconnect control channel after resume: %w", err)
 	}
 	return nil
 }
