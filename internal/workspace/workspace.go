@@ -65,6 +65,20 @@ type Options struct {
 	// Hypervisor optionally forces an OpenVMM hypervisor backend
 	// (e.g. "kvm", "whp", "mshv", "hvf"); empty = OpenVMM auto-detect.
 	Hypervisor string
+	// RootFS optionally names a directory containing a full Linux root
+	// filesystem (e.g. a Debian/Ubuntu systemd rootfs built with debootstrap).
+	// When set, the workspace boots it as root disk (/dev/vda, systemd as
+	// PID 1) instead of the minimal initramfs (guestd-as-PID-1) image, and
+	// guestd runs as the systemd service /usr/local/bin/guestd.
+	RootFS string
+	// BaseDisk optionally names a prepared raw ext4 root image used as the
+	// read-only lower layer for new workspaces when RootFS is set (created by
+	// tools/build-vmroot.sh); when empty, RootFS is packed into disk.raw once
+	// at workspace creation.
+	BaseDisk string
+	// RootSizeMB is the capacity of the per-workspace root disk in RootFS mode
+	// (default 2048 = 2 GiB); the base root filesystem itself is ~300 MiB.
+	RootSizeMB int
 	// DNS optionally overrides the guest's DNS server(s) written to
 	// /etc/resolv.conf (e.g. a cluster DNS IP like 10.96.0.10 that the host
 	// can reach). When empty the guest uses Consomme's gateway DNS (10.0.0.1),
@@ -167,6 +181,8 @@ func (w *Workspace) snapDir() string          { return filepath.Join(w.dir, "sna
 func (w *Workspace) snapState() string        { return filepath.Join(w.snapDir(), "state.bin") }
 func (w *Workspace) logPath() string          { return filepath.Join(w.dir, "openvmm.log") }
 func (w *Workspace) snapTempDir() string      { return filepath.Join(w.dir, "snap.tmp") }
+func (w *Workspace) rootPath() string         { return filepath.Join(w.dir, "root.raw") }
+func (w *Workspace) rootMode() bool           { return w.opt.RootFS != "" || w.opt.BaseDisk != "" }
 func (w *Workspace) hasSnapshot() bool        { _, err := os.Stat(w.snapState()); return err == nil }
 func (w *Workspace) hasRunningSnapshot() bool { return w.hasSnapshot() && w.state == "snapshotted" }
 
@@ -313,6 +329,49 @@ func materializeBlankTemplate(path string, size int64) error {
 	return f.Close()
 }
 
+// ensureRootDisk materializes the systemd root filesystem as a sparse raw
+// ext4 disk (root.raw) when the workspace runs a full distro rootfs.
+//
+//   - BaseDisk set: clone it with reflink (cp --reflink=auto, fallback to a
+//     normal sparse copy) so each workspace gets a writable CoW-ish root of
+//     the same size (BaseDisk is a prepared 2 GiB sparse ext4 with the distro
+//   - systemd + guestd service).
+//   - RootFS dir set: pack it into a fresh 2 GiB sparse ext4 with
+//     mke2fs -d (needs e2fsprogs on the host; done once per workspace).
+func (w *Workspace) ensureRootDisk() error {
+	if _, err := os.Stat(w.rootPath()); err == nil {
+		return nil
+	}
+	tmp := w.rootPath() + ".tmp"
+	_ = os.Remove(tmp)
+	if w.opt.BaseDisk != "" {
+		if out, err := exec.Command("cp", "--reflink=auto", "--sparse=always", w.opt.BaseDisk, tmp).CombinedOutput(); err != nil {
+			return fmt.Errorf("clone base root disk: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return os.Rename(tmp, w.rootPath())
+	}
+	// Pack RootFS directory with mke2fs -d into a sparse ext4 image.
+	sizeMB := w.opt.RootSizeMB
+	if sizeMB <= 0 {
+		sizeMB = 2048
+	}
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(int64(sizeMB) << 20); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	f.Close()
+	if out, err := exec.Command("mke2fs", "-q", "-t", "ext4", "-F", "-L", "root", "-d", w.opt.RootFS, tmp).CombinedOutput(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("mke2fs rootfs: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return os.Rename(tmp, w.rootPath())
+}
+
 // Start brings the workspace to "running": restores the snapshot when one is
 // pending, resumes a paused VM, or cold-boots OpenVMM.
 func (w *Workspace) Start(ctx context.Context) error {
@@ -366,7 +425,11 @@ func (w *Workspace) bootFresh(ctx context.Context) error {
 	if w.state == "running" {
 		return nil
 	}
-	if err := w.ensureDisk(); err != nil {
+	if w.rootMode() {
+		if err := w.ensureRootDisk(); err != nil {
+			return err
+		}
+	} else if err := w.ensureDisk(); err != nil {
 		return err
 	}
 	// Fresh boot: discard any leftover memory file from a killed VM.
@@ -386,7 +449,11 @@ func (w *Workspace) bootRestore(ctx context.Context) error {
 	if w.state == "running" {
 		return nil
 	}
-	if err := w.ensureDisk(); err != nil {
+	if w.rootMode() {
+		if err := w.ensureRootDisk(); err != nil {
+			return err
+		}
+	} else if err := w.ensureDisk(); err != nil {
 		return err
 	}
 	if err := w.spawnLocked(ctx, true); err != nil {
@@ -417,30 +484,39 @@ func (w *Workspace) startReaperLocked() {
 // openvmmArgs builds the OpenVMM command line for a cold boot or a restore.
 // Both use identical boot/device flags (required by OpenVMM snapshots).
 func (w *Workspace) openvmmArgs(restore bool, rpcPort int) []string {
-	// The guest's /etc/resolv.conf is passed via the kernel cmdline (base64)
-	// because guestd configures the network itself from the cmdline (there is
-	// no serial control channel anymore).
 	resolv := base64.RawURLEncoding.EncodeToString([]byte(w.guestDNSConfig()))
 	netArg := "pcie_port=rp1:consomme"
 	if rpcPort > 0 {
 		netArg += ":hostfwd=tcp:127.0.0.1:" + strconv.Itoa(rpcPort) + "-:7777"
 	}
-	args := []string{
-		"--single-process",
-		"--kernel", w.opt.KernelPath,
-		"--initrd", w.opt.InitrdPath,
-		"--cmdline", "console=ttyS0 reboot=k panic=1 init=/init quiet ws.resolv=" + resolv,
+	args := []string{"--single-process", "--kernel", w.opt.KernelPath}
+	disk := w.diskPath()
+	cmdline := "console=ttyS0 reboot=k panic=1 init=/init quiet ws.resolv=" + resolv
+	ports := []string{"rc0:rp1"}
+	if w.rootMode() {
+		// Full distro root filesystem (systemd as PID 1) on /dev/vda; the data
+		// workspace is the root disk itself (/workspace is a directory there),
+		// so no initramfs and no second disk are needed.
+		disk = w.rootPath()
+		cmdline = "console=ttyS0 root=/dev/vda rw init=/sbin/init quiet ws.resolv=" + resolv
+		ports = []string{"rc0:rp1"}
+	} else {
+		args = append(args, "--initrd", w.opt.InitrdPath)
+	}
+	args = append(args,
+		"--cmdline", cmdline,
 		"--processors", "1",
 		"--pcie-root-complex", "rc0",
 		"--pcie-root-port", "rc0:rp0",
 		"--pcie-root-port", "rc0:rp1",
-		"--virtio-blk", "file:" + w.diskPath() + ",pcie_port=rp0",
+		"--virtio-blk", "file:"+disk+",pcie_port=rp0",
 		"--virtio-net", netArg,
-		"--com1", "file=" + filepath.Join(w.dir, "console.log"),
+		"--com1", "file="+filepath.Join(w.dir, "console.log"),
 		"--com2", "none",
 		"--com3", "none",
 		"--log-file", w.logPath(),
-	}
+	)
+	_ = ports
 	if restore {
 		args = append(args, "--memory", "size="+strconv.Itoa(w.opt.MemMiB)+"M")
 		args = append(args, "--restore", "path="+w.snapDir()+",kind=same-vm")
@@ -493,14 +569,19 @@ func (w *Workspace) spawnLocked(ctx context.Context, restore bool) error {
 	if err := Supported(); err != nil {
 		return err
 	}
-	if w.opt.KernelPath == "" || w.opt.InitrdPath == "" {
-		return errors.New("workspace kernel/initrd not configured (-kernel, -initrd)")
+	if w.opt.KernelPath == "" {
+		return errors.New("workspace kernel not configured (-kernel)")
+	}
+	if !w.rootMode() && w.opt.InitrdPath == "" {
+		return errors.New("workspace initrd not configured (-initrd) (or set -base-root / -rootfs to boot a distro rootfs)")
 	}
 	if _, err := os.Stat(w.opt.KernelPath); err != nil {
 		return fmt.Errorf("kernel: %w", err)
 	}
-	if _, err := os.Stat(w.opt.InitrdPath); err != nil {
-		return fmt.Errorf("initrd: %w", err)
+	if !w.rootMode() {
+		if _, err := os.Stat(w.opt.InitrdPath); err != nil {
+			return fmt.Errorf("initrd: %w", err)
+		}
 	}
 	rpcPort, err := freeTCPPort()
 	if err != nil {

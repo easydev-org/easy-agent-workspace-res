@@ -46,6 +46,9 @@ func main() {
 		vcpu        = flag.Int64("vcpu-millis", 500, "CPU quota in millicores per VM (best effort via cpulimit)")
 		mem         = flag.Int("mem-mib", 1024, "memory per VM in MiB")
 		diskMB      = flag.Int("disk-mb", 16384, "persistent disk capacity per VM in MiB (default 16 GiB, sparse raw ext4: host only pays for written blocks)")
+		baseRoot    = flag.String("base-root", envOr("WORKSPACE_BASE_ROOT", ""), "prepared raw ext4 distro root disk (systemd as PID 1, guestd as a systemd service) cloned per workspace; enables systemd mode")
+		rootFS      = flag.String("rootfs", envOr("WORKSPACE_ROOTFS", ""), "directory with a full Linux root filesystem (e.g. debootstrap output) packed into a per-workspace root disk (systemd mode); needs mke2fs on the host")
+		rootSizeMB  = flag.Int("root-size-mb", 2048, "root disk capacity in MiB for -rootfs mode")
 		uiDir       = flag.String("ui-dir", envOr("WORKSPACE_UI_DIR", ""), "directory of the UI bundle (served at /res-ui/workspace-res/0.0.1/)")
 		backend     = flag.String("backend", "openvmm", "workspace backend: openvmm | fake")
 		guestDNS    = flag.String("guest-dns", envOr("WORKSPACE_GUEST_DNS", ""), "comma-separated DNS server(s) written to the guest /etc/resolv.conf (default: 10.0.0.1 = Consomme gateway -> host resolver)")
@@ -76,6 +79,7 @@ func main() {
 			DiskSizeMB: *diskMB, VCPU: *vcpu, MemMiB: *mem,
 			FreezeIdle: *freezeIdle, SnapIdle: *snapIdle, Hypervisor: *hypervisor,
 			DNS: splitCSV(*guestDNS), SearchDomains: splitCSV(*guestSearch),
+			RootFS: *rootFS, BaseDisk: *baseRoot, RootSizeMB: *rootSizeMB,
 		})
 		be = openvmmBE
 	}

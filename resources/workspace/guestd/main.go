@@ -85,22 +85,31 @@ func emitTo(t *transport, r Response) {
 }
 
 func main() {
-	_ = os.MkdirAll("/proc", 0755)
-	_ = unix.Mount("proc", "/proc", "proc", 0, "")
-	_ = os.MkdirAll("/sys", 0755)
-	_ = unix.Mount("sysfs", "/sys", "sysfs", 0, "")
-	_ = os.MkdirAll("/dev", 0755)
-	_ = unix.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
-	_ = os.MkdirAll(root, 0755)
-	_ = os.MkdirAll("/tmp", 0755)
-	for i := 0; i < 50; i++ {
-		if _, err := os.Stat("/dev/vda"); err == nil {
-			break
+	// PID 1 mode (minimal initramfs guest: guestd IS the init): mount the
+	// pseudo filesystems and the workspace disk. Under systemd (real distro
+	// rootfs) guestd is a normal service: systemd already mounted everything
+	// and /workspace is a directory on the root filesystem.
+	if os.Getpid() == 1 {
+		_ = os.MkdirAll("/proc", 0755)
+		_ = unix.Mount("proc", "/proc", "proc", 0, "")
+		_ = os.MkdirAll("/sys", 0755)
+		_ = unix.Mount("sysfs", "/sys", "sysfs", 0, "")
+		_ = os.MkdirAll("/dev", 0755)
+		_ = unix.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
+		_ = os.MkdirAll(root, 0755)
+		_ = os.MkdirAll("/tmp", 0755)
+		for i := 0; i < 50; i++ {
+			if _, err := os.Stat("/dev/vda"); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := unix.Mount("/dev/vda", root, "ext4", 0, ""); err != nil {
-		fmt.Fprintln(os.Stderr, "guestd: mount /dev/vda:", err)
+		if err := unix.Mount("/dev/vda", root, "ext4", 0, ""); err != nil {
+			fmt.Fprintln(os.Stderr, "guestd: mount /dev/vda:", err)
+		}
+	} else {
+		_ = os.MkdirAll(root, 0755)
+		_ = os.MkdirAll("/tmp", 0755)
 	}
 
 	resolv := resolvFromCmdline()
@@ -127,12 +136,26 @@ func resolvFromCmdline() string {
 	return "nameserver 10.0.0.1\noptions ndots:5\n"
 }
 
+// haveBusybox reports whether the minimal initramfs busybox exists. Full
+// distro rootfs (systemd) guests use the real coreutils/iproute2 instead.
+func haveBusybox() bool {
+	_, err := os.Stat(busyboxPath)
+	return err == nil
+}
+
 func bb(args ...string) error {
-	cmd := exec.Command(busyboxPath, args...)
-	cmd.Env = []string{"PATH=/bin:/sbin:/usr/bin:/usr/sbin"}
+	name, argv := busyboxPath, args
+	if !haveBusybox() {
+		if len(args) == 0 {
+			return nil
+		}
+		name, argv = args[0], args[1:]
+	}
+	cmd := exec.Command(name, argv...)
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin"}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("busybox %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(argv, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -348,9 +371,14 @@ func handle(trans *transport, req Request) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, busyboxPath, "sh", "-c", req.Cmd)
+		var cmd *exec.Cmd
+		if haveBusybox() {
+			cmd = exec.CommandContext(ctx, busyboxPath, "sh", "-c", req.Cmd)
+		} else {
+			cmd = exec.CommandContext(ctx, "/bin/sh", "-c", req.Cmd)
+		}
 		cmd.Dir = root
-		cmd.Env = []string{"PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/workspace", "PWD=/workspace"}
+		cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/workspace", "PWD=/workspace", "TERM=dumb"}
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf

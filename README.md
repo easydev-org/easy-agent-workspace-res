@@ -102,7 +102,39 @@ mandatory — it also carries the control channel.
 - **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
   `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
 
-## Guest image
+## Guest image: two modes
+
+### Minimal initramfs mode (default)
+
+`guestd` is PID 1 of a tiny initramfs (busybox + static Go). Fast boot (~0.6 s),
+small (~2.5 MiB), 16 GiB sparse data disk as `/dev/vda` mounted at `/workspace`.
+
+### Full distro / systemd mode (`-base-root` or `-rootfs`)
+
+Boot a real Linux root filesystem with **systemd as PID 1**; `guestd` runs as
+the systemd service `guestd.service` (after `workspace-network.service`, which
+brings up eth0). `/workspace` is a directory on the root disk (`root.raw`, a
+copy/sparse clone of the base root image per workspace, default 2 GiB capacity).
+
+- `-base-root <raw ext4>`: prepared root disk cloned per workspace
+  (`cp --reflink=auto --sparse=always`). Build it with:
+  `scripts/build-vmroot.sh /work/base-root.raw amd64 bookworm /work/vmroot`
+  (debootstrap Debian bookworm minbase + systemd + iproute2 + ping +
+  ca-certificates + e2fsprogs + curl + kmod, guestd installed, units enabled,
+  `mke2fs -d` packed into a 2 GiB ext4 image; ~140 MiB allocated on host).
+- `-rootfs <dir>`: pack a prepared directory into a per-workspace root disk at
+  first start (`mke2fs -t ext4 -d`, needs e2fsprogs on the host).
+- Boot cmdline: `console=ttyS0 root=/dev/vda rw init=/sbin/init quiet` (no
+  initrd). The `ws.resolv=` base64 argument is passed the same way.
+- Verified: systemd boots in ~2.1 s, `systemctl is-system-running` works,
+  `guestd.service` active, `exec`/`upload_file`/`download_file` over virtio-net
+  TCP 7777, network watchdog rebinds the NIC after pause/resume/snapshot
+  restore (freeze->resume 4.5 s, restore ~5 s), snapshot save ~0.5 s.
+- The kernel must have ext4, virtio-blk, virtio-net, systemd requirements
+  (cgroups, devtmpfs, proc/sysfs) built in; the workspace kernel in `/work/ws`
+  works.
+
+## Guest image (minimal)
 
 The guest is a Linux kernel (`vmlinux` for x86_64, `Image` for arm64) plus an
 initramfs built from `resources/workspace/guestd` (static Go, PID 1) and
