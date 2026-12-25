@@ -100,10 +100,16 @@ only (host firewall/VPN/proxy apply because traffic uses host sockets).
 - **Idle handling**: after `-freeze-idle` (default 70s) the VM is paused
   (`freeze`); after `-snap-idle` (default 10m, `0` disables) a snapshot is saved
   and OpenVMM stopped. The next call restores (or cold-boots) transparently.
-- **Persistent disk**: `disk.raw` (ext4). New workspaces decompress an embedded
-  empty 64 MiB ext4 image (`internal/workspace/blank_ext4.gz`, a few KiB), so no
-  `mkfs.ext4` is needed on Windows/macOS; if `mkfs.ext4` exists and `-disk-mb`
-  differs from 64 it is used instead.
+- **Persistent disk**: `disk.raw`, a **sparse raw ext4 image, 16 GiB capacity by
+  default** (`-disk-mb 16384`). It is created with `truncate` + `mkfs.ext4 -m 0
+  -i 1048576 -J size=4` (or the sparse embedded template fallback), so a fresh
+  workspace only allocates ~10-25 MiB on the host; the rest of the 16 GiB is a
+  sparse hole that gets allocated as the guest writes, and is never reserved up
+  front (host `du` grows with real usage, `du --apparent-size` stays 16G).
+  Without `mkfs.ext4` (Windows/macOS) the service materializes an embedded 64 MiB
+  empty ext4 template sparsely (`internal/workspace/blank_ext4.gz`) and logs a
+  warning that the disk is 64 MiB instead of the requested size; install e2fsprogs
+  (or run in WSL) for full-size disks there.
 - **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
   `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
 
@@ -128,7 +134,7 @@ workspace-res \
   -addr 127.0.0.1:8090 -nats nats://127.0.0.1:4222 -files-url http://127.0.0.1:8080 \
   -root ~/.easy-agent/workspaces \
   -openvmm /path/to/openvmm -kernel /path/to/kernel -initrd /path/to/initrd.gz \
-  [-hypervisor kvm|mshv|whp|hvf] [-mem-mib 1024] [-disk-mb 64] \
+  [-hypervisor kvm|mshv|whp|hvf] [-mem-mib 1024] [-disk-mb 16384] \
   [-net=true] [-guest-dns 10.0.0.1] [-guest-search a,b] \
   [-freeze-idle 70s] [-snap-idle 10m] [-ui-dir path/to/ui] [-backend openvmm|fake]
 ```

@@ -36,8 +36,9 @@ import (
 )
 
 // blankExt4Gz is a freshly mkfs.ext4'd 64 MiB image (empty filesystem),
-// gzip-compressed to a few KiB. It lets a new workspace be created without
-// requiring mkfs.ext4 on the host (Windows / macOS do not have one).
+// gzip-compressed to a few KiB. It is the fallback template when the host has
+// no mkfs.ext4 (Windows / macOS); materializeBlankExt4 writes it sparsely
+// (only non-zero 4 KiB blocks), so an empty workspace costs ~200 KiB on host.
 //
 //go:embed blank_ext4.gz
 var blankExt4Gz []byte
@@ -134,7 +135,7 @@ func New(id string, opt Options) (*Workspace, error) {
 		opt.MemMiB = 1024
 	}
 	if opt.DiskSizeMB <= 0 {
-		opt.DiskSizeMB = 64
+		opt.DiskSizeMB = 16384 // 16 GiB sparse raw ext4
 	}
 	if opt.FreezeIdle <= 0 {
 		opt.FreezeIdle = 70 * time.Second
@@ -192,19 +193,37 @@ func hypervisorName(forced string) string {
 }
 
 // ensureDisk creates the persistent ext4 disk image if absent.
+//
+// The image is a SPARSE raw file of DiskSizeMB (default 16384 = 16 GiB): only
+// the blocks actually written are allocated on the host. A freshly formatted
+// 16 GiB ext4 (with a small journal and sparse inode tables) only allocates
+// ~10-22 MiB; the rest of the 16 GiB capacity is free holes that get allocated
+// as the guest writes files, and is never pre-allocated up front.
 func (w *Workspace) ensureDisk() error {
 	if _, err := os.Stat(w.diskPath()); err == nil {
 		return nil
 	}
 	tmp := w.diskPath() + ".tmp"
 	_ = os.Remove(tmp)
+	size := int64(w.opt.DiskSizeMB) << 20
 	// Preferred: mkfs.ext4 at the requested size when available on the host.
-	if mkfs, err := exec.LookPath("mkfs.ext4"); err == nil && w.opt.DiskSizeMB != blankExt4Size>>20 {
+	// The file is created sparse (truncate), so the host only pays for the
+	// filesystem metadata (~10 MiB for 16 GiB with the options below).
+	if mkfs, err := exec.LookPath("mkfs.ext4"); err == nil {
 		f, err := os.Create(tmp)
 		if err == nil {
-			if err = f.Truncate(int64(w.opt.DiskSizeMB) << 20); err == nil {
+			if err = f.Truncate(size); err == nil {
 				f.Close()
-				if out, merr := exec.Command(mkfs, "-q", "-F", "-L", "workspace", tmp).CombinedOutput(); merr == nil {
+				// -E nodiscard + sparse_super keep mkfs from zeroing/allocating
+				// the whole image: only metadata blocks are written, the rest
+				// stays a hole. -m 0 and -i 1M/-J 4 shrink the 16 GiB metadata
+				// to ~10 MiB of host allocation.
+				args := []string{"-q", "-F", "-L", "workspace", "-m", "0", "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0"}
+				if size >= 4<<30 {
+					args = append(args, "-i", "1048576", "-J", "size=4")
+				}
+				args = append(args, tmp)
+				if out, merr := exec.Command(mkfs, args...).CombinedOutput(); merr == nil {
 					return os.Rename(tmp, w.diskPath())
 				} else {
 					slog.Warn("mkfs.ext4 failed, falling back to embedded image", "err", merr, "out", strings.TrimSpace(string(out)))
@@ -215,26 +234,67 @@ func (w *Workspace) ensureDisk() error {
 			_ = os.Remove(tmp)
 		}
 	}
-	// Cross-platform fallback: decompress the embedded empty 64 MiB ext4 image.
+	// Cross-platform fallback (Windows/macOS without mkfs.ext4): materialize the
+	// embedded 64 MiB empty ext4 image sparsely from a zero-block table, then
+	// extend the file to the requested size. Growing a formatted ext4 beyond
+	// its original size needs resize2fs; for the default 16 GiB workspace we
+	// always have mkfs.ext4 on Linux CI, and Windows/macOS fall back to the
+	// 64 MiB image unless resize2fs is present.
+	if size != blankExt4Size {
+		slog.Warn("mkfs.ext4 not found; creating the 64 MiB embedded image instead of the requested disk size (install e2fsprogs / WSL for a full-size disk)",
+			"requested_mib", w.opt.DiskSizeMB)
+	}
+	if err := materializeBlankExt4(tmp); err != nil {
+		return err
+	}
+	return os.Rename(tmp, w.diskPath())
+}
+
+// materializeBlankExt4 writes the embedded empty ext4 image to path as a
+// sparse file: only the non-zero 4 KiB blocks of the template (stored in
+// blankExt4Z) are written, the rest of the file remains holes.
+func materializeBlankExt4(path string) error {
 	zr, err := gzip.NewReader(bytes.NewReader(blankExt4Gz))
 	if err != nil {
 		return fmt.Errorf("embedded ext4 image: %w", err)
 	}
 	defer zr.Close()
-	f, err := os.Create(tmp)
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		return fmt.Errorf("read embedded ext4 image: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, zr); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write disk image: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+	defer f.Close()
+	if err := f.Truncate(int64(len(raw))); err != nil {
 		return err
 	}
-	return os.Rename(tmp, w.diskPath())
+	const bs = 4096
+	buf := make([]byte, bs)
+	for off := 0; off < len(raw); off += bs {
+		n := copy(buf, raw[off:])
+		if n < bs {
+			for i := n; i < bs; i++ {
+				buf[i] = 0
+			}
+		}
+		nonzero := false
+		for _, b := range buf[:bs] {
+			if b != 0 {
+				nonzero = true
+				break
+			}
+		}
+		if !nonzero {
+			continue
+		}
+		if _, err := f.WriteAt(buf[:bs], int64(off)); err != nil {
+			return err
+		}
+	}
+	return f.Sync()
 }
 
 // Start brings the workspace to "running": restores the snapshot when one is

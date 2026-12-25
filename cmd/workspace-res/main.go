@@ -45,7 +45,7 @@ func main() {
 		snapIdle    = flag.Duration("snap-idle", 10*time.Minute, "snapshot the VM after this longer idle period (0 disables)")
 		vcpu        = flag.Int64("vcpu-millis", 500, "CPU quota in millicores per VM (best effort via cpulimit)")
 		mem         = flag.Int("mem-mib", 1024, "memory per VM in MiB")
-		diskMB      = flag.Int("disk-mb", 64, "persistent disk size per VM in MiB (64 = embedded image)")
+		diskMB      = flag.Int("disk-mb", 16384, "persistent disk capacity per VM in MiB (default 16 GiB, sparse raw ext4: host only pays for written blocks)")
 		uiDir       = flag.String("ui-dir", envOr("WORKSPACE_UI_DIR", ""), "directory of the UI bundle (served at /res-ui/workspace-res/0.0.1/)")
 		backend     = flag.String("backend", "openvmm", "workspace backend: openvmm | fake")
 		netOn       = flag.Bool("net", true, "attach a virtio-net NIC using OpenVMM consomme user-mode NAT (guest 10.0.0.2/24, gw/DNS 10.0.0.1, outbound only); false = isolated VM")
