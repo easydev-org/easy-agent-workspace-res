@@ -324,16 +324,47 @@ func (s *Service) registerFiles() {
 			if s.files == nil {
 				return nil, ctx.NewLocalizedError(arp.ErrUnavailable, "workspace.file_service_off", nil)
 			}
-			data, _, err := s.be.ReadFile(ctx.Cancel, ctx.Resource, a.Path, 0, 0)
+			// Stream the file from the workspace to the file service in chunks:
+			// the guest serial channel cannot carry one multi-MB JSON frame.
+			// First read a 1-byte probe to learn the total size, then stream
+			// chunks through an io.Pipe into the multipart upload.
+			_, total, err := s.be.ReadFile(ctx.Cancel, ctx.Resource, a.Path, 0, 1)
 			if err != nil {
 				return nil, ctx.NewLocalizedError(arp.ErrNotFound, "workspace.file_not_found", map[string]any{"path": a.Path}, err.Error())
 			}
+			pr, pw := io.Pipe()
+			go func() {
+				const chunk = 32 << 10
+				var off int64
+				for off < total {
+					n := int64(chunk)
+					if off+n > total {
+						n = total - off
+					}
+					data, _, rerr := s.be.ReadFile(ctx.Cancel, ctx.Resource, a.Path, off, n)
+					if rerr != nil {
+						_ = pw.CloseWithError(rerr)
+						return
+					}
+					if len(data) == 0 {
+						break
+					}
+					if _, werr := pw.Write(data); werr != nil {
+						_ = pw.CloseWithError(werr)
+						return
+					}
+					off += int64(len(data))
+				}
+				// Empty file: still upload so a file_code is returned.
+				_ = pw.Close()
+			}()
 			name := a.Name
 			if name == "" {
 				parts := splitPath(a.Path)
 				name = parts[len(parts)-1]
 			}
-			meta, err := s.files.Upload(ctx.Cancel, name, "", bytesReader(data))
+			meta, err := s.files.Upload(ctx.Cancel, name, "", pr)
+			_ = pr.Close()
 			if err != nil {
 				return nil, ctx.NewLocalizedError(arp.ErrUnavailable, "workspace.upload_failed", nil, err.Error())
 			}
@@ -355,14 +386,34 @@ func (s *Service) registerFiles() {
 				return nil, ctx.NewLocalizedError(arp.ErrNotFound, "workspace.download_failed", map[string]any{"file_code": a.FileCode}, err.Error())
 			}
 			defer rc.Close()
-			data, err := readLimited(rc, 64<<20)
-			if err != nil {
-				return nil, ctx.NewLocalizedError(arp.ErrUnavailable, "workspace.download_failed", nil, err.Error())
+			// Write the downloaded stream into the workspace in chunks so every
+			// guestd write_request frame stays small (serial channel limit).
+			const chunk = 32 << 10
+			var written int64
+			buf := make([]byte, chunk)
+			for {
+				nr, rerr := rc.Read(buf)
+				if nr > 0 {
+					w, werr := s.be.WriteFile(ctx.Cancel, ctx.Resource, a.Path, buf[:nr], written > 0)
+					if werr != nil {
+						return nil, ctx.NewLocalizedError(arp.ErrInternal, "workspace.write_failed", nil, werr.Error())
+					}
+					written += int64(w)
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					return nil, ctx.NewLocalizedError(arp.ErrUnavailable, "workspace.download_failed", nil, rerr.Error())
+				}
 			}
-			n, err := s.be.WriteFile(ctx.Cancel, ctx.Resource, a.Path, data, false)
-			if err != nil {
-				return nil, ctx.NewLocalizedError(arp.ErrInternal, "workspace.write_failed", nil, err.Error())
+			if written == 0 {
+				// Ensure an empty file exists even for 0-byte downloads.
+				if _, werr := s.be.WriteFile(ctx.Cancel, ctx.Resource, a.Path, nil, false); werr != nil {
+					return nil, ctx.NewLocalizedError(arp.ErrInternal, "workspace.write_failed", nil, werr.Error())
+				}
 			}
+			n := written
 			return map[string]any{"written": n, "path": a.Path}, nil
 		})
 }

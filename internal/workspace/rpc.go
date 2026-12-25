@@ -41,6 +41,16 @@ type guestFile struct {
 
 // call sends one request to guestd and waits for the matching response.
 func (w *Workspace) call(ctx context.Context, req guestReq) (guestResp, error) {
+	// Track in-flight guest requests without taking w.mu: call() is also used
+	// while spawnLocked/waitReady hold w.mu (no self-deadlock).
+	w.busyMu.Lock()
+	w.busy++
+	w.busyMu.Unlock()
+	defer func() {
+		w.busyMu.Lock()
+		w.busy--
+		w.busyMu.Unlock()
+	}()
 	w.rpcMu.Lock()
 	w.nextID++
 	req.ID = w.nextID

@@ -93,6 +93,8 @@ type Workspace struct {
 	serialLn string
 	state    string // new | running | frozen | snapshotted | closed
 	lastUse  time.Time
+	busyMu   sync.Mutex
+	busy     int
 	closed   bool
 	reaperOn bool
 	limitCmd *exec.Cmd
@@ -664,7 +666,7 @@ func (w *Workspace) waitReady(ctx context.Context, timeout time.Duration) error 
 
 func (w *Workspace) readSerial(r io.Reader) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		idx := strings.Index(line, "WSP:")
@@ -884,7 +886,18 @@ func (w *Workspace) reaperLoop() {
 		}
 		state := w.state
 		idle := time.Since(w.lastUse)
+		idleOK := idle >= w.opt.FreezeIdle
 		w.mu.Unlock()
+		if !idleOK {
+			continue
+		}
+		// Do not freeze while a guest RPC is in flight (it would never answer).
+		w.busyMu.Lock()
+		busy := w.busy > 0
+		w.busyMu.Unlock()
+		if busy {
+			continue
+		}
 		if state == "running" && idle >= w.opt.FreezeIdle {
 			if err := w.Freeze(); err == nil {
 				slog.Info("workspace frozen after idle", "id", w.id, "idle", idle.Round(time.Second))

@@ -31,7 +31,11 @@ architecture.
   - `status` — `{state: new|running|frozen|snapshotted, backend: openvmm, isolation: vm, hypervisor}`
   - `exec` — run a shell command in `/workspace` (`cmd`, `timeout_s`)
   - `read_file` / `write_file` / `list` / `stat` — file API inside `/workspace`
-  - `upload_file` / `download_file` — exchange files with the shared file service (`file_code`)
+  - `upload_file(path, name?)` — read a file from `/workspace` and upload it to the core
+    public file service (`POST /v1/files`); returns `{file_code, file:"file:<code>", size,
+    sha256, name}` (the file code is the capability URL: `GET /files/<code>`)
+  - `download_file(file_code, path)` — fetch `file_code` from the core file service and
+    write it into `/workspace/<path>` (created/truncated), returns `{written, path}`
   - `freeze` / `resume` — pause / resume the VM (SIGSTOP-like through the OpenVMM REPL, instant)
   - `snapshot` — save a full VM snapshot (memory + device state) and stop OpenVMM; next use restores in ms
   - `delete` — stop and remove the VM directory (disk + snapshot)
@@ -113,6 +117,14 @@ only (host firewall/VPN/proxy apply because traffic uses host sockets).
   truncation creates holes natively. For non-default `-disk-mb` sizes the host
   `mkfs.ext4` is used (sparse truncate + `-m 0 -i 1M -J 4` for >=4 GiB); if it
   is absent the 16 GiB template is used with a warning.
+- **File transfer**: `upload_file`/`download_file` stream through the guest serial
+  channel in 32 KiB chunks (each guestd frame is a base64 JSON line; the emulated
+  16550 UART + line scanner make this ~50-100 KiB/s, so small/medium files are fine,
+  multi-hundred-MB files are slow). The core file service itself accepts up to
+  256 MiB per upload. Both methods are idempotent-friendly writes and run as
+  ordinary ARP invokes, so an Agent uses `invoke(resource_type="workspace",
+  resource_id="<ws>", method="upload_file", args={path, name?})` and gets the
+  `file_code` back in the resource result message.
 - **Lifetime**: `arp.WatchParentDeath()` + the stdin pipe EOF tie OpenVMM to
   `workspace-res`; `SIGINT`/`SIGTERM` closes all VMs (disks/snapshots kept).
 

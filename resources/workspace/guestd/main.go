@@ -60,9 +60,22 @@ var outMu sync.Mutex
 
 func emit(r Response) {
 	raw, _ := json.Marshal(r)
-	line := "WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n"
+	line := []byte("WSP:" + base64.StdEncoding.EncodeToString(raw) + "\n")
 	outMu.Lock()
-	_, _ = os.Stdout.WriteString(line)
+	// Write the whole frame: a single Write to the serial tty can be partial
+	// for large payloads (e.g. read_file of a multi-MB file), which would cut
+	// the frame and hang the host's line scanner forever.
+	for len(line) > 0 {
+		n, err := os.Stdout.Write(line)
+		if n > 0 {
+			line = line[n:]
+		}
+		if err != nil {
+			if n == 0 {
+				break
+			}
+		}
+	}
 	outMu.Unlock()
 }
 
