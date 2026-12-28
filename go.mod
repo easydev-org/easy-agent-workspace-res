@@ -3,7 +3,7 @@ module github.com/easydev-org/easy-agent-workspace-res
 go 1.24
 
 require (
-	github.com/easydev-org/easy-agent-core v0.0.13
+	github.com/easydev-org/easy-agent-core v0.0.14
 	github.com/nats-io/nats.go v1.39.1
 	golang.org/x/sys v0.30.0
 )
