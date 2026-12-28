@@ -11,10 +11,12 @@ import (
 )
 
 func TestFakeServiceFlowAndLocalization(t *testing.T) {
-	rs := arp.NewMemoryRoleStore()
-	rs.Set(WorkspaceType, "ws-1", "user")
+	accts := arp.NewMemoryAccountStore()
+	acct := "acc-test"
+	accts.PutAccount(acct)
+	_ = accts.PutResource(acct, arp.ResourceBinding{ResourceType: WorkspaceType, ResourceID: "ws-1", Role: "user"})
 	svc := New(Options{Backend: NewFake()})
-	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: rs}, nil)
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: accts}, nil)
 
 	// manifest declares the single role, methods and events
 	m := svc.ARP().Manifest()
@@ -36,7 +38,7 @@ func TestFakeServiceFlowAndLocalization(t *testing.T) {
 		if args != nil {
 			raw = mustJSON(t, args)
 		}
-		return srv.Dispatch(arp.Caller{}, "c-"+method+"-"+strconv.Itoa(seq), WorkspaceType, "ws-1", method, raw, "", 0)
+		return srv.DispatchAccount(arp.Caller{}, "c-"+method+"-"+strconv.Itoa(seq), acct, WorkspaceType, "ws-1", method, raw, "", 0)
 	}
 
 	rp := call("create", nil, "zh")
@@ -113,12 +115,18 @@ func TestLocalizedSchemaDescZh(t *testing.T) {
 	}
 }
 
-func TestRequiresGrantedRole(t *testing.T) {
+func TestRequiresAccountResource(t *testing.T) {
 	svc := New(Options{Backend: NewFake()})
-	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: arp.NewMemoryRoleStore()}, nil)
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: arp.NewMemoryAccountStore()}, nil)
+	// no account id → forbidden
 	rp := srv.Dispatch(arp.Caller{}, "c1", WorkspaceType, "ws-x", "status", []byte("{}"), "", 0)
 	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
-		t.Fatalf("expected forbidden without grant, got %+v", rp)
+		t.Fatalf("expected forbidden without account, got %+v", rp)
+	}
+	// account that does not hold the resource → forbidden
+	rp = srv.DispatchAccount(arp.Caller{}, "c2", "acc-empty", WorkspaceType, "ws-x", "status", []byte("{}"), "", 0)
+	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("expected forbidden for account without resource, got %+v", rp)
 	}
 }
 

@@ -1,5 +1,7 @@
 github.com/easydev-org/easy-agent-core v0.0.14 h1:/U00QrcN994QBryfMYgkaCobOb/AMCh/zgtGWrkNXoI=
 github.com/easydev-org/easy-agent-core v0.0.14/go.mod h1:HEDITUj+5pLbvXg/GAGXMvqWmven7nnfVDuOmQ8x6U4=
+github.com/easydev-org/easy-agent-core v0.0.15 h1:A4ve4rRloTanv7st+2VuPFb7Ho9Io4hSrHMVLLY5fn8=
+github.com/easydev-org/easy-agent-core v0.0.15/go.mod h1:HEDITUj+5pLbvXg/GAGXMvqWmven7nnfVDuOmQ8x6U4=
 github.com/klauspost/compress v1.18.0 h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=
 github.com/klauspost/compress v1.18.0/go.mod h1:2Pp+KzxcywXVXMr50+X0Q/Lsb43OQHYWRCY2AiWywWQ=
 github.com/nats-io/nats.go v1.39.1 h1:oTkfKBmz7W047vRxV762M67ZdXeOtUgvbBaNoQ+3PPk=
