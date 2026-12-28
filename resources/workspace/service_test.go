@@ -137,3 +137,51 @@ func mustUnmarshal(t *testing.T, b []byte, v any) {
 		t.Fatal(err)
 	}
 }
+
+// Account model: an account holds multiple resources; the provider resolves
+// the role per (account_id, resource_type, resource_id).
+func TestAccountModelAndSharedWorkspace(t *testing.T) {
+	accts := arp.NewMemoryAccountStore()
+	svc := New(Options{Backend: NewFake()})
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: accts}, nil)
+	// provision: empty account creates one; two accounts can hold ws-shared
+	ra := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "r1", ResourceType: WorkspaceType, ResourceID: "ws-shared", Role: "user"})
+	rb := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "r2", ResourceType: WorkspaceType, ResourceID: "ws-shared", Role: "user"})
+	if !ra.OK || !rb.OK || ra.AccountID == "" || rb.AccountID == "" || ra.AccountID == rb.AccountID {
+		t.Fatalf("provision: %+v %+v", ra, rb)
+	}
+	// a second workspace on account A
+	r2 := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "r3", AccountID: ra.AccountID, ResourceType: WorkspaceType, ResourceID: "ws-a2", Role: "user"})
+	if !r2.OK || r2.AccountID != ra.AccountID {
+		t.Fatalf("provision ws-a2: %+v", r2)
+	}
+	call := func(acct, rid, cid string) arp.ResultPayload {
+		return srv.DispatchAccount(arp.Caller{}, cid, acct, WorkspaceType, rid, "create", []byte("{}"), "", 0)
+	}
+	if rp := call(ra.AccountID, "ws-shared", "c1"); !rp.OK {
+		t.Fatalf("account A ws-shared: %+v", rp.Error)
+	}
+	if rp := call(rb.AccountID, "ws-shared", "c2"); !rp.OK {
+		t.Fatalf("account B ws-shared: %+v", rp.Error)
+	}
+	if rp := call(ra.AccountID, "ws-a2", "c3"); !rp.OK {
+		t.Fatalf("account A ws-a2: %+v", rp.Error)
+	}
+	// account B does not hold ws-a2
+	if rp := call(rb.AccountID, "ws-a2", "c4"); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("account B ws-a2 should be forbidden: %+v", rp)
+	}
+	// deprovision removes only from account A; account B keeps ws-shared, disk kept
+	srv.DispatchDeprovision(arp.ProvisionArgs{AccountID: ra.AccountID, ResourceType: WorkspaceType, ResourceID: "ws-shared"})
+	if rp := call(ra.AccountID, "ws-shared", "c5"); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("account A ws-shared should be forbidden: %+v", rp)
+	}
+	if rp := call(rb.AccountID, "ws-shared", "c6"); !rp.OK {
+		t.Fatalf("account B ws-shared should still work: %+v", rp.Error)
+	}
+	// events carry the accounts holding the workspace; disk/state preserved
+	accts.PutResource(ra.AccountID, arp.ResourceBinding{ResourceType: WorkspaceType, ResourceID: "ws-shared", Role: "user"})
+	if ids := accts.AccountsForResource(WorkspaceType, "ws-shared"); len(ids) != 2 {
+		t.Fatalf("accounts holding ws-shared: %v", ids)
+	}
+}

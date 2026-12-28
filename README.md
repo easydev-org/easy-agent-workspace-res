@@ -41,8 +41,16 @@ architecture.
   - `snapshot` — save a full VM snapshot (memory + device state) and stop OpenVMM; next use restores in ms
   - `delete` — stop and remove the VM directory (disk + snapshot)
 - Events: `state_changed` (`{id, state}`).
-- Provision/deprovision handlers: provision records the role (resource_id → role);
-  deprovision deletes the workspace.
+- Accounts (permission model): the provider keeps accounts (`arp.AccountStore`) that hold
+  `(resource_type, resource_id, role, scope?, ttl?)` entries. Core binds each
+  `(agent, service)` to one account id and injects `account_id` into every invoke; the service
+  resolves the role from that account's resource list (`ctx.AccountID`/`ctx.Role`) and rejects
+  invokes for resources the account does not hold. Two accounts may hold the same workspace
+  (sharing); removing it from one account does not affect the other.
+- Provision/deprovision: provision adds the workspace to the account's resource list (creates
+  the account when `account_id` is empty) without starting the VM; deprovision removes the
+  workspace from the account but keeps the VM/disk (use the `delete` method to remove it).
+  Events carry the account ids holding the workspace; core routes them to bound agents.
 
 ## How a VM runs
 

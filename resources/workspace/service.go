@@ -77,6 +77,9 @@ func (s *Service) ARP() *arp.Service      { return s.svc }
 
 func (s *Service) emit(ctx context.Context, rid, ev string, payload any) {
 	if s.notify != nil {
+		// Events route by account: the SDK fills account_ids from the account
+		// store (every account holding this workspace) and core maps
+		// account_id → agent_id via its binding table.
 		_ = s.notify(ctx, WorkspaceType, rid, ev, payload)
 	}
 }
@@ -276,13 +279,21 @@ func (s *Service) register() {
 			return map[string]any{"deleted": true}, nil
 		})
 	s.registerFiles()
+	// Provisioning (account model): core sends account_id + (resource_type,
+	// resource_id, role, scope, ttl). The SDK records the resource on the
+	// account's resource list (creating the account if it does not exist); the
+	// handler only returns details about the workspace. Workspaces are created
+	// lazily on first use, so provisioning does not start the VM.
 	arp.Provision(svc, WorkspaceType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
 		st := s.be.Status(ctx.Cancel, a.ResourceID)
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID,
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID,
 			Details: map[string]any{"state": st.State, "workspace_id": a.ResourceID, "role": a.Role, "backend": st.Backend, "isolation": st.Isolation}}, nil
 	})
+	// Deprovision removes the resource from the account (the SDK does that
+	// before calling the handler); the workspace disk/VM is kept — deleting a
+	// workspace is an explicit `delete` method, and another account may still
+	// hold the same workspace.
 	arp.Deprovision(svc, WorkspaceType, func(ctx *arp.Ctx, a arp.ProvisionArgs) *arp.Error {
-		_ = s.be.Delete(ctx.Cancel, a.ResourceID)
 		return nil
 	})
 }
